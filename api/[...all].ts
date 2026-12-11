@@ -39,7 +39,7 @@ const EMBEDDED_SEED_GALLERY: GalleryData = {
   title: 'موقع ديزاين أحمد',
   subtitle: 'معرض أعمالي — فيديوهات ومونتاج',
   whatsapp: '0021027633072',
-  accent: '#22d3a7',
+  accent: '#f5b942',
   categories: [{ id: 'all', name: 'الكل' }],
   videos: [
     { id: 'mxjaaj6jb07v', name: 'dddccc.2.mp4', link: 'https://files.catbox.moe/gzbzb0.mp4', size: 1156240, category: 'all', date: '2026-12-11T17:52:52.123Z' },

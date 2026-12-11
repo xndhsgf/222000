@@ -10,7 +10,7 @@ interface SettingsWorkspaceProps {
   onNotify: (msg: string) => void;
 }
 
-const ACCENT_PRESETS = ['#22d3a7', '#38bdf8', '#f59e0b', '#f43f5e', '#a78bfa'];
+const ACCENT_PRESETS = ['#f5b942', '#e11d48', '#8b5cf6', '#38bdf8', '#22d3a7'];
 
 export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   gallery,
