@@ -41,6 +41,11 @@ export interface GalleryMeta {
   count: number;
   lastChangeNote: string;
   autoSyncedToCode: boolean;
+  changedFiles?: string[];
+  lastPushedVersion?: number;
+  lastPushedAt?: string;
+  lastCommitSha?: string;
+  lastCommitUrl?: string;
 }
 
 export interface GalleryCodePayload {
@@ -50,5 +55,28 @@ export interface GalleryCodePayload {
   count: number;
   lastChangeNote: string;
   autoSyncedToCode: boolean;
+  changedFiles?: string[];
 }
+
+export interface GitHubSyncStatus {
+  configured: boolean;
+  repo: string;
+  branch: string;
+  hasUnpushedChanges: boolean;
+  lastPushedVersion?: number;
+  lastPushedAt?: string;
+  lastCommitSha?: string;
+  lastCommitUrl?: string;
+}
+
+export interface GitHubPushResult {
+  ok: boolean;
+  commitSha: string;
+  commitUrl: string;
+  repo: string;
+  branch: string;
+  count: number;
+  updatedAt: string;
+}
+
 

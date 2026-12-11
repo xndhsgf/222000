@@ -41,6 +41,11 @@ export interface GalleryMeta {
   count: number;
   lastChangeNote: string;
   autoSyncedToCode: boolean;
+  changedFiles?: string[];
+  lastPushedVersion?: number;
+  lastPushedAt?: string;
+  lastCommitSha?: string;
+  lastCommitUrl?: string;
 }
 
 // <SEED_GALLERY_START>
@@ -232,21 +237,21 @@ function readGallery(): GalleryData {
   return g;
 }
 
+function buildApiTsWithSeed(content: string, g: GalleryData): string | null {
+  const startIdx = content.indexOf(SEED_START_MARKER);
+  const endIdx = content.indexOf(SEED_END_MARKER);
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return null;
+  const replacement = `${SEED_START_MARKER}\nconst EMBEDDED_SEED_GALLERY: GalleryData = ${JSON.stringify(g, null, 2)};\n${SEED_END_MARKER}`;
+  return content.slice(0, startIdx) + replacement + content.slice(endIdx + SEED_END_MARKER.length);
+}
+
 function syncSeedCodeFile(g: GalleryData): boolean {
   if (isVercel) return false;
   try {
     if (!fs.existsSync(apiSeedFile)) return false;
     const content = fs.readFileSync(apiSeedFile, 'utf8');
-    const startIdx = content.indexOf(SEED_START_MARKER);
-    const endIdx = content.indexOf(SEED_END_MARKER);
-    if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return false;
-
-    const replacement = `${SEED_START_MARKER}\nconst EMBEDDED_SEED_GALLERY: GalleryData = ${JSON.stringify(g, null, 2)};\n${SEED_END_MARKER}`;
-    const updated =
-      content.slice(0, startIdx) +
-      replacement +
-      content.slice(endIdx + SEED_END_MARKER.length);
-
+    const updated = buildApiTsWithSeed(content, g);
+    if (!updated) return false;
     if (updated !== content) {
       fs.writeFileSync(apiSeedFile, updated, 'utf8');
     }
@@ -264,6 +269,7 @@ function readMeta(): GalleryMeta {
     count: g.videos.length,
     lastChangeNote: 'النسخة الحالية من المعرض',
     autoSyncedToCode: !isVercel,
+    changedFiles: !isVercel ? ['data/gallery.json', 'api/[...all].ts'] : ['data/gallery.json'],
   };
   const saved = readJSON<GalleryMeta>(metaFile, fallback);
   return {
@@ -272,23 +278,199 @@ function readMeta(): GalleryMeta {
     count: g.videos.length,
     lastChangeNote: saved.lastChangeNote || fallback.lastChangeNote,
     autoSyncedToCode: typeof saved.autoSyncedToCode === 'boolean' ? saved.autoSyncedToCode : !isVercel,
+    changedFiles: Array.isArray(saved.changedFiles) ? saved.changedFiles : fallback.changedFiles,
+    lastPushedVersion: saved.lastPushedVersion,
+    lastPushedAt: saved.lastPushedAt,
+    lastCommitSha: saved.lastCommitSha,
+    lastCommitUrl: saved.lastCommitUrl,
   };
 }
 
 function writeGallery(g: GalleryData, changeNote = 'تم تحديث بيانات المعرض'): GalleryMeta {
   writeJSON(galleryFile, g);
   const autoSyncedToCode = syncSeedCodeFile(g);
+  const prev = readJSON<Partial<GalleryMeta>>(metaFile, {});
   const meta: GalleryMeta = {
     version: Date.now(),
     updatedAt: new Date().toISOString(),
     count: Array.isArray(g.videos) ? g.videos.length : 0,
     lastChangeNote: changeNote,
     autoSyncedToCode,
+    changedFiles: autoSyncedToCode ? ['data/gallery.json', 'api/[...all].ts'] : ['data/gallery.json'],
+    lastPushedVersion: prev.lastPushedVersion,
+    lastPushedAt: prev.lastPushedAt,
+    lastCommitSha: prev.lastCommitSha,
+    lastCommitUrl: prev.lastCommitUrl,
   };
   try {
     writeJSON(metaFile, meta);
   } catch {}
   return meta;
+}
+
+function getGitHubConfig() {
+  const token = (process.env.GITHUB_TOKEN || '').trim();
+  const repoRaw = (process.env.GITHUB_REPO || 'xndhsgf/222000').trim();
+  const branch = (process.env.GITHUB_BRANCH || 'main').trim() || 'main';
+  const validRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(repoRaw) ? repoRaw : 'xndhsgf/222000';
+  return { token, repo: validRepo, branch };
+}
+
+async function ghApi<T>(url: string, token: string, init: RequestInit = {}): Promise<T> {
+  const r = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'ahmed-design-gallery',
+      ...(init.headers || {}),
+    },
+  });
+  const text = await r.text();
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {}
+  if (!r.ok) {
+    const ghMsg =
+      parsed && typeof parsed === 'object' && 'message' in parsed
+        ? String((parsed as { message: unknown }).message)
+        : text.slice(0, 180);
+    throw new Error(`GitHub (${r.status}): ${ghMsg || 'تعذر الاتصال بـ GitHub'}`);
+  }
+  return parsed as T;
+}
+
+let githubPushInFlight = false;
+
+async function pushGalleryToGitHub() {
+  const { token, repo, branch } = getGitHubConfig();
+  if (!token) {
+    const err = new Error('لم يتم ضبط مفتاح GITHUB_TOKEN في إعدادات الأسرار (Secrets) أو متغيرات البيئة.');
+    (err as Error & { needsSetup?: boolean }).needsSetup = true;
+    throw err;
+  }
+  if (githubPushInFlight) {
+    throw new Error('يوجد رفع قيد التنفيذ حاليًا إلى GitHub، انتظر لحظة.');
+  }
+  githubPushInFlight = true;
+  try {
+    const g = readGallery();
+    const meta = readMeta();
+    const apiBase = `https://api.github.com/repos/${repo}`;
+
+    const ref = await ghApi<{ object: { sha: string } }>(
+      `${apiBase}/git/ref/heads/${encodeURIComponent(branch)}`,
+      token,
+    );
+    const headSha = ref.object.sha;
+
+    const headCommit = await ghApi<{ tree: { sha: string } }>(
+      `${apiBase}/git/commits/${headSha}`,
+      token,
+    );
+    const baseTreeSha = headCommit.tree.sha;
+
+    const galleryJsonText = JSON.stringify(g, null, 2) + '\n';
+    let apiTsText: string | null = null;
+    if (!isVercel && fs.existsSync(apiSeedFile)) {
+      syncSeedCodeFile(g);
+      apiTsText = fs.readFileSync(apiSeedFile, 'utf8');
+    } else {
+      const rawRes = await fetch(
+        `${apiBase}/contents/api/${encodeURIComponent('[...all].ts')}?ref=${encodeURIComponent(branch)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github.raw+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'ahmed-design-gallery',
+          },
+        },
+      );
+      if (rawRes.ok) {
+        const remoteApiText = await rawRes.text();
+        apiTsText = buildApiTsWithSeed(remoteApiText, g);
+      }
+    }
+
+    const blobJobs: Array<Promise<{ path: string; sha: string }>> = [
+      ghApi<{ sha: string }>(`${apiBase}/git/blobs`, token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: galleryJsonText, encoding: 'utf-8' }),
+      }).then((b) => ({ path: 'data/gallery.json', sha: b.sha })),
+    ];
+
+    if (apiTsText) {
+      blobJobs.push(
+        ghApi<{ sha: string }>(`${apiBase}/git/blobs`, token, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: apiTsText, encoding: 'utf-8' }),
+        }).then((b) => ({ path: 'api/[...all].ts', sha: b.sha })),
+      );
+    }
+
+    const blobs = await Promise.all(blobJobs);
+
+    const newTree = await ghApi<{ sha: string }>(`${apiBase}/git/trees`, token, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base_tree: baseTreeSha,
+        tree: blobs.map((b) => ({
+          path: b.path,
+          mode: '100644',
+          type: 'blob',
+          sha: b.sha,
+        })),
+      }),
+    });
+
+    const commitMsg = `تحديث المعرض (${g.videos.length} فيديو): ${meta.lastChangeNote}`;
+    const newCommit = await ghApi<{ sha: string }>(`${apiBase}/git/commits`, token, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: commitMsg,
+        tree: newTree.sha,
+        parents: [headSha],
+      }),
+    });
+
+    await ghApi(`${apiBase}/git/refs/heads/${encodeURIComponent(branch)}`, token, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sha: newCommit.sha }),
+    });
+
+    const pushedAt = new Date().toISOString();
+    const commitUrl = `https://github.com/${repo}/commit/${newCommit.sha}`;
+    const updatedMeta: GalleryMeta = {
+      ...meta,
+      lastPushedVersion: meta.version,
+      lastPushedAt: pushedAt,
+      lastCommitSha: newCommit.sha,
+      lastCommitUrl: commitUrl,
+    };
+    try {
+      writeJSON(metaFile, updatedMeta);
+    } catch {}
+
+    return {
+      ok: true,
+      commitSha: newCommit.sha,
+      commitUrl,
+      repo,
+      branch,
+      count: g.videos.length,
+      updatedAt: pushedAt,
+    };
+  } finally {
+    githubPushInFlight = false;
+  }
 }
 
 function readHistory(): HistoryItem[] {
@@ -670,7 +852,37 @@ app.get('/api/gallery/code', (_req, res) => {
     count: g.videos.length,
     lastChangeNote: meta.lastChangeNote,
     autoSyncedToCode: meta.autoSyncedToCode,
+    changedFiles: meta.changedFiles,
   });
+});
+
+app.get('/api/github/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { token, repo, branch } = getGitHubConfig();
+  const meta = readMeta();
+  res.json({
+    configured: Boolean(token),
+    repo,
+    branch,
+    hasUnpushedChanges: Boolean(meta.version > 1 && meta.lastPushedVersion !== meta.version),
+    lastPushedVersion: meta.lastPushedVersion,
+    lastPushedAt: meta.lastPushedAt,
+    lastCommitSha: meta.lastCommitSha,
+    lastCommitUrl: meta.lastCommitUrl,
+  });
+});
+
+app.post('/api/github/push', async (_req, res) => {
+  try {
+    const result = await pushGalleryToGitHub();
+    res.json(result);
+  } catch (err) {
+    const needsSetup = Boolean((err as Error & { needsSetup?: boolean }).needsSetup);
+    res.status(needsSetup ? 400 : 500).json({
+      error: err instanceof Error ? err.message : 'تعذر رفع التحديث إلى GitHub.',
+      needsSetup,
+    });
+  }
 });
 
 app.get('/api/gallery/export-json', (_req, res) => {

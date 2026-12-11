@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Code2,
   ExternalLink,
+  GitBranch,
   Layers,
+  Loader2,
   Menu,
   MessageCircle,
   RefreshCw,
   ShoppingBag,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { ClientGalleryView } from './components/ClientGalleryView';
@@ -17,7 +20,15 @@ import { HistoryWorkspace } from './components/HistoryWorkspace';
 import { SettingsWorkspace } from './components/SettingsWorkspace';
 import { UploadWorkspace } from './components/UploadWorkspace';
 import { VideoLightbox } from './components/VideoLightbox';
-import type { GalleryData, GalleryMeta, GalleryVideo, HistoryEntry, ServerInfo } from './types';
+import type {
+  GalleryData,
+  GalleryMeta,
+  GalleryVideo,
+  GitHubPushResult,
+  GitHubSyncStatus,
+  HistoryEntry,
+  ServerInfo,
+} from './types';
 import { formatWhatsAppHref } from './utils/format';
 
 type StudioTab = 'gallery' | 'upload' | 'history' | 'settings';
@@ -51,6 +62,15 @@ export default function App() {
   const [lastSessionChangeNote, setLastSessionChangeNote] = useState<string>('');
   const [remoteUpdateAvailable, setRemoteUpdateAvailable] = useState<GalleryMeta | null>(null);
   const [refreshingRemote, setRefreshingRemote] = useState<boolean>(false);
+  const [githubStatus, setGithubStatus] = useState<GitHubSyncStatus | null>(null);
+  const [pushingGitHub, setPushingGitHub] = useState<boolean>(false);
+  const [autoPushGitHub, setAutoPushGitHub] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('auto_push_github') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const knownVersionRef = useRef<number>(0);
   const [cartIdsList, setCartIdsList] = useState<string[]>(() => {
     try {
@@ -68,6 +88,55 @@ export default function App() {
     }, 2600);
   }, []);
 
+  const handleToggleAutoPush = useCallback(
+    (enabled: boolean) => {
+      setAutoPushGitHub(enabled);
+      try {
+        localStorage.setItem('auto_push_github', String(enabled));
+      } catch {}
+      notify(enabled ? 'تم تفعيل الرفع التلقائي على GitHub' : 'تم إيقاف الرفع التلقائي');
+    },
+    [notify],
+  );
+
+  const refreshGitHubStatus = useCallback(async () => {
+    if (isClientRoute) return null;
+    try {
+      const res = await fetch('/api/github/status');
+      if (res.ok) {
+        const st = (await res.json()) as GitHubSyncStatus;
+        setGithubStatus(st);
+        return st;
+      }
+    } catch {}
+    return null;
+  }, [isClientRoute]);
+
+  const handlePushGitHub = useCallback(async () => {
+    setPushingGitHub(true);
+    try {
+      const res = await fetch('/api/github/push', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as Partial<GitHubPushResult> & {
+        error?: string;
+        needsSetup?: boolean;
+      };
+      if (!res.ok) {
+        if (data.needsSetup) {
+          setCodeModalOpen(true);
+        }
+        throw new Error(data.error || 'تعذر رفع التحديث إلى GitHub');
+      }
+      setSessionChangeCount(0);
+      setSessionSyncBannerOpen(false);
+      await refreshGitHubStatus();
+      notify(`تم رفع التحديث إلى ${data.repo || 'GitHub'} بنجاح`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'تعذر رفع التحديث إلى GitHub');
+    } finally {
+      setPushingGitHub(false);
+    }
+  }, [notify, refreshGitHubStatus]);
+
   const broadcastSync = useCallback((version: number) => {
     try {
       if (typeof BroadcastChannel !== 'undefined') {
@@ -79,7 +148,7 @@ export default function App() {
   }, []);
 
   const notifyMutation = useCallback(
-    async (note: string) => {
+    async (note: string, triggerAutoPush = true) => {
       setSessionChangeCount((c) => c + 1);
       setLastSessionChangeNote(note);
       setSessionSyncBannerOpen(true);
@@ -89,25 +158,35 @@ export default function App() {
           const meta = (await res.json()) as GalleryMeta;
           knownVersionRef.current = meta.version;
           broadcastSync(meta.version);
-          return;
+        } else {
+          const fallbackVersion = Date.now();
+          knownVersionRef.current = fallbackVersion;
+          broadcastSync(fallbackVersion);
         }
-      } catch {}
-      const fallbackVersion = Date.now();
-      knownVersionRef.current = fallbackVersion;
-      broadcastSync(fallbackVersion);
+      } catch {
+        const fallbackVersion = Date.now();
+        knownVersionRef.current = fallbackVersion;
+        broadcastSync(fallbackVersion);
+      }
+
+      const st = await refreshGitHubStatus();
+      if (triggerAutoPush && autoPushGitHub && st?.configured) {
+        await handlePushGitHub();
+      }
     },
-    [broadcastSync],
+    [autoPushGitHub, broadcastSync, handlePushGitHub, refreshGitHubStatus],
   );
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [gRes, infoRes, metaRes, hRes] = await Promise.all([
+      const [gRes, infoRes, metaRes, hRes, ghRes] = await Promise.all([
         fetch('/api/gallery'),
         fetch('/api/info'),
         fetch('/api/gallery/meta'),
         isClientRoute ? Promise.resolve(null) : fetch('/api/history'),
+        isClientRoute ? Promise.resolve(null) : fetch('/api/github/status'),
       ]);
       if (!gRes.ok) throw new Error('تعذر تحميل بيانات المعرض');
       const gData = (await gRes.json()) as GalleryData;
@@ -123,6 +202,9 @@ export default function App() {
       }
       if (hRes && hRes.ok) {
         setHistory((await hRes.json()) as HistoryEntry[]);
+      }
+      if (ghRes && ghRes.ok) {
+        setGithubStatus((await ghRes.json()) as GitHubSyncStatus);
       }
       setRemoteUpdateAvailable(null);
     } catch (err) {
@@ -643,22 +725,53 @@ export default function App() {
           )}
 
           {!isClientRoute && sessionSyncBannerOpen && sessionChangeCount > 0 && tab !== 'upload' && (
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-700/80 bg-[#121218] px-4 py-3">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-[#16151c] px-4 py-3.5">
               <div className="flex items-center gap-3 min-w-0">
-                <Code2 className="h-4 w-4 shrink-0" style={{ color: accent }} />
-                <p className="text-xs text-zinc-200 truncate">
-                  تم رصد <span className="font-mono-num font-bold">{sessionChangeCount}</span> تغييرات جديدة ({lastSessionChangeNote}) وتحديث أكواد المشروع.
-                </p>
+                <GitBranch className="h-4 w-4 shrink-0" style={{ color: accent }} />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-zinc-100 truncate">
+                    تم تعديل الكود بـ <span className="font-mono-num">{sessionChangeCount}</span> تغييرات جديدة ({lastSessionChangeNote}) — هل تريد رفع التحديث على GitHub؟
+                  </p>
+                  <p className="text-[11px] text-zinc-400 truncate">
+                    تم تحديث <span dir="ltr" className="font-mono-num text-amber-300">data/gallery.json</span> و{' '}
+                    <span dir="ltr" className="font-mono-num text-amber-300">api/[...all].ts</span> تلقائيًا.
+                  </p>
+                </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                {githubStatus?.configured ? (
+                  <button
+                    type="button"
+                    disabled={pushingGitHub}
+                    onClick={handlePushGitHub}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                    style={{ backgroundColor: accent }}
+                  >
+                    {pushingGitHub ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <UploadCloud className="h-3.5 w-3.5" />
+                    )}
+                    <span>{pushingGitHub ? 'جاري الرفع...' : 'نعم، ارفع التحديث الآن'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setCodeModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition-opacity hover:opacity-90 whitespace-nowrap"
+                    style={{ backgroundColor: accent }}
+                  >
+                    <UploadCloud className="h-3.5 w-3.5" />
+                    <span>نعم، رفع التحديث / عرض الأكواد</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setCodeModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition-opacity hover:opacity-90 whitespace-nowrap"
-                  style={{ backgroundColor: accent }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500 whitespace-nowrap"
                 >
                   <Code2 className="h-3.5 w-3.5" />
-                  <span>تحديث الأكواد والتصدير</span>
+                  <span>التفاصيل</span>
                 </button>
                 <button
                   type="button"
@@ -776,10 +889,20 @@ export default function App() {
                   accent={accent}
                   ffmpegAvailable={serverInfo.ffmpegAvailable}
                   isVercel={serverInfo.isVercel}
+                  githubStatus={githubStatus}
+                  pushingGitHub={pushingGitHub}
+                  autoPushGitHub={autoPushGitHub}
+                  onToggleAutoPush={handleToggleAutoPush}
+                  onPushGitHub={handlePushGitHub}
                   onUploaded={(entry) => setHistory((prev) => [entry, ...prev])}
                   onVideoAdded={(video) => {
                     setGallery((prev) => (prev ? { ...prev, videos: [video, ...prev.videos] } : prev));
-                    notifyMutation(`تمت إضافة فيديو: ${video.name}`);
+                    notifyMutation(`تمت إضافة فيديو: ${video.name}`, false);
+                  }}
+                  onBatchCompleted={() => {
+                    if (autoPushGitHub && githubStatus?.configured) {
+                      handlePushGitHub();
+                    }
                   }}
                   onOpenGallery={() => setTab('gallery')}
                   onOpenCodeSync={() => setCodeModalOpen(true)}
@@ -869,6 +992,11 @@ export default function App() {
       <CodeSyncModal
         open={codeModalOpen}
         accent={accent}
+        githubStatus={githubStatus}
+        pushingGitHub={pushingGitHub}
+        autoPushGitHub={autoPushGitHub}
+        onToggleAutoPush={handleToggleAutoPush}
+        onPushGitHub={handlePushGitHub}
         onClose={() => setCodeModalOpen(false)}
         onNotify={notify}
       />
