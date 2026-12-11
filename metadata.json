@@ -1,0 +1,6 @@
+{
+  "name": "موقع ديزاين أحمد — معرض الأعمال وأداة الفيديو",
+  "description": "معرض أعمال فيديوهات ومونتاج احترافي مع أداة ضغط ورفع الفيديو وإدارة الروابط والتصنيفات.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

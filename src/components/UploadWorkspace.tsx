@@ -1,0 +1,538 @@
+import React, { useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Link2,
+  Loader2,
+  Plus,
+  UploadCloud,
+} from 'lucide-react';
+import type { GalleryCategory, GalleryVideo, HistoryEntry } from '../types';
+import { formatBytes } from '../utils/format';
+
+interface QueueItem {
+  localId: string;
+  file: File;
+  status: 'pending' | 'compressing' | 'uploading' | 'done' | 'error';
+  message?: string;
+  originalSize: number;
+  finalSize?: number;
+  link?: string;
+  addedToGallery?: boolean;
+}
+
+interface UploadWorkspaceProps {
+  categories: GalleryCategory[];
+  accent: string;
+  ffmpegAvailable: boolean;
+  onUploaded: (entry: HistoryEntry) => void;
+  onVideoAdded: (video: GalleryVideo) => void;
+  onNotify: (msg: string) => void;
+}
+
+export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
+  categories,
+  accent,
+  ffmpegAvailable,
+  onUploaded,
+  onVideoAdded,
+  onNotify,
+}) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [compressEnabled, setCompressEnabled] = useState<boolean>(ffmpegAvailable);
+  const [maxWidth, setMaxWidth] = useState<number>(1280);
+  const [crf, setCrf] = useState<number>(26);
+  const [autoAddGallery, setAutoAddGallery] = useState<boolean>(true);
+  const [targetCategory, setTargetCategory] = useState<string>('all');
+  const [showCatboxSettings, setShowCatboxSettings] = useState<boolean>(false);
+  const [userhash, setUserhash] = useState<string>(() => localStorage.getItem('catbox_userhash') || '');
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [running, setRunning] = useState<boolean>(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [directName, setDirectName] = useState('');
+  const [directLink, setDirectLink] = useState('');
+  const [directCategory, setDirectCategory] = useState('all');
+  const [addingDirect, setAddingDirect] = useState(false);
+
+  const updateUserhash = (val: string) => {
+    setUserhash(val);
+    localStorage.setItem('catbox_userhash', val.trim());
+  };
+
+  const processFiles = async (files: FileList | File[]) => {
+    const picked = Array.from(files).filter((f) => f.size > 0);
+    if (!picked.length) return;
+
+    const newItems: QueueItem[] = picked.map((file) => ({
+      localId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      status: 'pending',
+      originalSize: file.size,
+    }));
+
+    setQueue((prev) => [...newItems, ...prev]);
+    setRunning(true);
+
+    for (const item of newItems) {
+      try {
+        let blobToUpload: Blob = item.file;
+        let finalSize = item.file.size;
+
+        if (compressEnabled && ffmpegAvailable && item.file.type.startsWith('video/')) {
+          setQueue((prev) =>
+            prev.map((q) => (q.localId === item.localId ? { ...q, status: 'compressing' } : q)),
+          );
+          const compRes = await fetch(
+            `/api/compress?name=${encodeURIComponent(item.file.name)}&maxw=${maxWidth}&crf=${crf}`,
+            {
+              method: 'POST',
+              body: item.file,
+            },
+          );
+          if (!compRes.ok) {
+            const errJson = await compRes.json().catch(() => ({}));
+            throw new Error(errJson.error || 'فشل ضغط الفيديو');
+          }
+          blobToUpload = await compRes.blob();
+          finalSize = blobToUpload.size;
+        }
+
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.localId === item.localId ? { ...q, status: 'uploading', finalSize } : q,
+          ),
+        );
+
+        const qs = new URLSearchParams({
+          name: item.file.name,
+          type: item.file.type || 'video/mp4',
+          userhash: userhash.trim(),
+        });
+        const upRes = await fetch(`/api/upload?${qs.toString()}`, {
+          method: 'POST',
+          body: blobToUpload,
+        });
+        const upData = await upRes.json();
+        if (!upRes.ok) {
+          throw new Error(upData.error || 'فشل الرفع إلى Catbox');
+        }
+
+        onUploaded(upData as HistoryEntry);
+
+        let added = false;
+        if (autoAddGallery) {
+          const addRes = await fetch('/api/gallery/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: item.file.name,
+              link: upData.link,
+              size: finalSize,
+              category: targetCategory,
+            }),
+          });
+          if (addRes.ok) {
+            const addedVideo = await addRes.json();
+            onVideoAdded(addedVideo as GalleryVideo);
+            added = true;
+          }
+        }
+
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.localId === item.localId
+              ? {
+                  ...q,
+                  status: 'done',
+                  finalSize,
+                  link: upData.link,
+                  addedToGallery: added,
+                }
+              : q,
+          ),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'حدث خطأ أثناء المعالجة';
+        setQueue((prev) =>
+          prev.map((q) => (q.localId === item.localId ? { ...q, status: 'error', message: msg } : q)),
+        );
+      }
+    }
+
+    setRunning(false);
+    onNotify('اكتملت معالجة الملفات');
+  };
+
+  const handleManualAddToGallery = async (item: QueueItem) => {
+    if (!item.link || item.addedToGallery) return;
+    const res = await fetch('/api/gallery/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: item.file.name,
+        link: item.link,
+        size: item.finalSize || item.originalSize,
+        category: targetCategory,
+      }),
+    });
+    if (res.ok) {
+      const video = await res.json();
+      onVideoAdded(video as GalleryVideo);
+      setQueue((prev) =>
+        prev.map((q) => (q.localId === item.localId ? { ...q, addedToGallery: true } : q)),
+      );
+      onNotify('تمت إضافة الفيديو إلى المعرض');
+    }
+  };
+
+  const handleCopy = async (id: string, link: string) => {
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopiedId(id);
+      onNotify('تم نسخ الرابط');
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {}
+  };
+
+  const handleDirectAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directLink.trim()) return;
+    setAddingDirect(true);
+    try {
+      const res = await fetch('/api/gallery/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: directName.trim() || 'فيديو جديد',
+          link: directLink.trim(),
+          size: 0,
+          category: directCategory,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'تعذر إضافة الرابط');
+      onVideoAdded(data as GalleryVideo);
+      setDirectName('');
+      setDirectLink('');
+      onNotify('تمت إضافة الرابط للمعرض بنجاح');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر إضافة الرابط');
+    } finally {
+      setAddingDirect(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+      <div className="space-y-6 lg:col-span-8">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            if (e.dataTransfer.files?.length) processFiles(e.dataTransfer.files);
+          }}
+          onClick={() => inputRef.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              inputRef.current?.click();
+            }
+          }}
+          className={`flex cursor-pointer flex-col items-center justify-center gap-4 rounded-2xl border-2 border-dashed px-6 py-12 text-center transition-colors ${
+            dragging
+              ? 'border-emerald-400 bg-emerald-950/20'
+              : 'border-zinc-800 bg-[#111114] hover:border-zinc-600'
+          }`}
+        >
+          <input
+            ref={inputRef}
+            type="file"
+            multiple
+            accept="video/*,.mp4,.mov,.webm,.mkv"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                processFiles(e.target.files);
+                e.target.value = '';
+              }
+            }}
+          />
+          <div className="flex h-14 w-14 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-200">
+            <UploadCloud className="h-6 w-6" style={{ color: accent }} />
+          </div>
+          <div className="space-y-1">
+            <h2 className="font-display text-lg font-bold text-zinc-100">
+              اسحب الفيديوهات هنا أو اضغط للاختيار
+            </h2>
+            <p className="text-sm text-zinc-400">
+              يدعم رفع ملفات متعددة دفعة واحدة حتى 200 ميجابايت مع ضغط تلقائي عبر FFmpeg ورفع مباشر على Catbox
+            </p>
+          </div>
+          <span
+            className="inline-flex items-center gap-2 rounded-lg px-5 py-2 text-sm font-semibold text-zinc-950"
+            style={{ backgroundColor: accent }}
+          >
+            اختيار ملفات الفيديو
+          </span>
+        </div>
+
+        <div className="rounded-2xl border border-zinc-800/90 bg-[#111114] p-5 sm:p-6">
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3.5 py-2.5 text-sm text-zinc-200">
+              <span>ضغط الفيديو تلقائيًا</span>
+              <input
+                type="checkbox"
+                checked={compressEnabled}
+                disabled={!ffmpegAvailable}
+                onChange={(e) => setCompressEnabled(e.target.checked)}
+                className="h-4 w-4 accent-emerald-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1.5 text-xs text-zinc-400">
+              <span>أقصى عرض (الدقة)</span>
+              <select
+                value={maxWidth}
+                disabled={!compressEnabled || !ffmpegAvailable}
+                onChange={(e) => setMaxWidth(Number(e.target.value))}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+              >
+                <option value={720}>720p (حجم خفيف)</option>
+                <option value={1280}>1280px HD (موصى به)</option>
+                <option value={1920}>1920px Full HD</option>
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1.5 text-xs text-zinc-400">
+              <span>معامل الجودة (CRF)</span>
+              <select
+                value={crf}
+                disabled={!compressEnabled || !ffmpegAvailable}
+                onChange={(e) => setCrf(Number(e.target.value))}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+              >
+                <option value={22}>22 (جودة عالية)</option>
+                <option value={26}>26 (متوازن)</option>
+                <option value={30}>30 (توفير مساحة)</option>
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1.5 text-xs text-zinc-400">
+              <span>التصنيف عند الإضافة</span>
+              <select
+                value={targetCategory}
+                onChange={(e) => setTargetCategory(e.target.value)}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-600 focus:outline-none"
+              >
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-zinc-800/80 pt-4">
+            <label className="inline-flex items-center gap-2.5 text-sm text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoAddGallery}
+                onChange={(e) => setAutoAddGallery(e.target.checked)}
+                className="h-4 w-4 accent-emerald-400"
+              />
+              <span>إضافة الفيديوهات المرفوعة تلقائيًا إلى المعرض</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setShowCatboxSettings((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200"
+            >
+              <span>إعدادات حساب Catbox (اختياري)</span>
+              {showCatboxSettings ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            </button>
+          </div>
+
+          {showCatboxSettings && (
+            <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                كود الحساب (userhash) — اتركه فارغًا للرفع العام بدون حساب
+              </label>
+              <input
+                type="text"
+                value={userhash}
+                onChange={(e) => updateUserhash(e.target.value)}
+                placeholder="مثال: a1b2c3d4e5f6..."
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none font-mono-num"
+                dir="ltr"
+              />
+            </div>
+          )}
+        </div>
+
+        {queue.length > 0 && (
+          <div className="space-y-3 rounded-2xl border border-zinc-800/90 bg-[#111114] p-5">
+            <div className="flex items-center justify-between border-b border-zinc-800/80 pb-3">
+              <h3 className="font-display text-sm font-bold text-zinc-100">
+                قائمة الرفع ({queue.length})
+              </h3>
+              {!running && (
+                <button
+                  type="button"
+                  onClick={() => setQueue([])}
+                  className="text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  تفريغ القائمة
+                </button>
+              )}
+            </div>
+
+            <div className="divide-y divide-zinc-800/70">
+              {queue.map((item) => (
+                <div
+                  key={item.localId}
+                  className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="truncate text-sm font-medium text-zinc-100">{item.file.name}</div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                      <span className="font-mono-num">{formatBytes(item.originalSize)}</span>
+                      {item.finalSize !== undefined && item.finalSize !== item.originalSize && (
+                        <>
+                          <span aria-hidden="true">←</span>
+                          <span className="font-mono-num text-emerald-400">
+                            {formatBytes(item.finalSize)}
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {item.status === 'pending' && 'في الانتظار'}
+                        {item.status === 'compressing' && 'جاري الضغط عبر FFmpeg...'}
+                        {item.status === 'uploading' && 'جاري الرفع إلى Catbox...'}
+                        {item.status === 'done' && 'تم الرفع بنجاح'}
+                        {item.status === 'error' && (
+                          <span className="text-rose-400">{item.message || 'فشلت العملية'}</span>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {(item.status === 'compressing' || item.status === 'uploading') && (
+                      <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
+                    )}
+                    {item.link && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(item.localId, item.link!)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-700 whitespace-nowrap"
+                        >
+                          {copiedId === item.localId ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>نسخ</span>
+                        </button>
+                        {!item.addedToGallery ? (
+                          <button
+                            type="button"
+                            onClick={() => handleManualAddToGallery(item)}
+                            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-zinc-950 whitespace-nowrap"
+                            style={{ backgroundColor: accent }}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>إضافة للمعرض</span>
+                          </button>
+                        ) : (
+                          <span className="text-xs font-medium text-emerald-400">في المعرض</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <aside className="lg:col-span-4">
+        <form
+          onSubmit={handleDirectAdd}
+          className="space-y-4 rounded-2xl border border-zinc-800/90 bg-[#111114] p-6"
+        >
+          <div className="flex items-center gap-2.5">
+            <Link2 className="h-5 w-5" style={{ color: accent }} />
+            <h3 className="font-display text-base font-bold text-zinc-100">إضافة رابط فيديو مباشر</h3>
+          </div>
+          <p className="text-xs leading-relaxed text-zinc-400">
+            إذا كان لديك رابط MP4 جاهز بالفعل، يمكنك إضافته مباشرة إلى المعرض بدون إعادة رفع.
+          </p>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-zinc-300">عنوان الفيديو</label>
+            <input
+              type="text"
+              value={directName}
+              onChange={(e) => setDirectName(e.target.value)}
+              placeholder="مثال: إعلان موشن جرافيك"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-zinc-300">رابط الفيديو (URL)</label>
+            <input
+              type="url"
+              required
+              value={directLink}
+              onChange={(e) => setDirectLink(e.target.value)}
+              placeholder="https://files.catbox.moe/..."
+              dir="ltr"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none font-mono-num"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-zinc-300">التصنيف</label>
+            <select
+              value={directCategory}
+              onChange={(e) => setDirectCategory(e.target.value)}
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 focus:border-zinc-600 focus:outline-none"
+            >
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="submit"
+            disabled={addingDirect}
+            className="w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{ backgroundColor: accent }}
+          >
+            {addingDirect ? 'جاري الإضافة...' : 'إضافة إلى المعرض'}
+          </button>
+        </form>
+      </aside>
+    </div>
+  );
+};
