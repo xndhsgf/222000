@@ -14,6 +14,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const TMP_DIR = path.join(ROOT, 'tmp');
 const GALLERY_FILE = path.join(DATA_DIR, 'gallery.json');
 const HISTORY_FILE = path.join(DATA_DIR, 'history.json');
@@ -21,6 +22,7 @@ const SEED_GALLERY = path.join(ROOT, 'public/assets/aistudio/gallery_779d3e35.js
 const SEED_HISTORY = path.join(ROOT, 'public/assets/aistudio/history_7aae1c25.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
 if (!fs.existsSync(GALLERY_FILE) && fs.existsSync(SEED_GALLERY)) {
@@ -108,6 +110,16 @@ function hasFfmpeg(): boolean {
 
 const FFMPEG_OK = hasFfmpeg();
 
+function getRequestBaseUrl(req: express.Request): string {
+  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.headers.host;
+  if (host) {
+    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || (host.includes('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
+    return `${proto}://${host}`;
+  }
+  if (process.env.APP_URL) return process.env.APP_URL.replace(/\/+$/, '');
+  return `http://localhost:${PORT}`;
+}
+
 function runFfmpeg(input: string, output: string, maxw: number, crf: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const args = [
@@ -157,20 +169,34 @@ async function uploadToCatbox(buf: Buffer, filename: string, mime: string, userh
   const r = await fetch('https://catbox.moe/user/api.php', {
     method: 'POST',
     body: fd,
-    headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
   });
 
   const text = (await r.text()).trim();
   if (!r.ok || !/^https?:\/\//.test(text)) {
-    if (/not signed in|invalid userhash|userhash/i.test(text)) {
-      throw new Error('كود الحساب (userhash) غير صحيح أو منتهي. امسحه من إعدادات الرفع أو استخدم كودًا جديدًا.');
-    }
     throw new Error(text || `فشل الرفع، كود ${r.status}`);
   }
   return text;
 }
 
-function buildStandaloneGalleryHtml(data: ReturnType<typeof readGallery>) {
+function saveLocalUpload(filePathOrBuffer: string | Buffer, originalName: string, baseUrl: string) {
+  const ext = path.extname(originalName).toLowerCase() || '.mp4';
+  const safeExt = /\.(mp4|mov|webm|mkv|m4v)$/.test(ext) ? ext : '.mp4';
+  const storedName = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}${safeExt}`;
+  const destPath = path.join(UPLOADS_DIR, storedName);
+  if (Buffer.isBuffer(filePathOrBuffer)) {
+    fs.writeFileSync(destPath, filePathOrBuffer);
+  } else {
+    fs.copyFileSync(filePathOrBuffer, destPath);
+  }
+  const size = fs.statSync(destPath).size;
+  return {
+    link: `${baseUrl}/uploads/${storedName}`,
+    size,
+  };
+}
+
+function buildStandaloneGalleryHtml(data: GalleryData) {
   const safeJson = JSON.stringify(data).replace(/</g, '\\u003c');
   const waDigits = (data.whatsapp || '').replace(/[^\d]/g, '');
   const waHref = waDigits ? `https://wa.me/${waDigits}` : '';
@@ -240,15 +266,15 @@ render();
 async function createServer() {
   const app = express();
 
+  // Serve locally hosted uploaded videos with Range/seeking support
+  app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d', acceptRanges: true }));
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, t: Date.now(), ffmpegAvailable: FFMPEG_OK });
   });
 
   app.get('/api/info', (req, res) => {
-    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-    const host = req.headers.host || `localhost:${PORT}`;
-    const appUrl = process.env.APP_URL || `${proto}://${host}`;
-    res.json({ ffmpegAvailable: FFMPEG_OK, appUrl });
+    res.json({ ffmpegAvailable: FFMPEG_OK, appUrl: getRequestBaseUrl(req) });
   });
 
   app.get('/api/gallery', (_req, res) => {
@@ -272,7 +298,7 @@ async function createServer() {
         }));
       g.categories = [{ id: 'all', name: 'الكل' }, ...cleaned];
       const valid = new Set(g.categories.map((c) => c.id));
-      g.videos.forEach((v: { category: string }) => {
+      g.videos.forEach((v) => {
         if (!valid.has(v.category)) v.category = 'all';
       });
     }
@@ -282,12 +308,12 @@ async function createServer() {
 
   app.post('/api/gallery/add', express.json({ limit: '512kb' }), (req, res) => {
     const body = req.body || {};
-    if (!body.link || !/^https?:\/\//.test(body.link)) {
+    if (!body.link || (!/^https?:\/\//.test(body.link) && !body.link.startsWith('/uploads/'))) {
       return res.status(400).json({ error: 'رابط غير صالح.' });
     }
     const g = readGallery();
     const valid = new Set(g.categories.map((c) => c.id));
-    const video = {
+    const video: GalleryVideo = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       name: String(body.name || 'فيديو').slice(0, 160),
       link: String(body.link),
@@ -303,9 +329,7 @@ async function createServer() {
   app.post('/api/gallery/update', express.json({ limit: '128kb' }), (req, res) => {
     const body = req.body || {};
     const g = readGallery();
-    const v = g.videos.find((x: { id: string }) => x.id === body.id) as
-      | { id: string; name: string; category: string }
-      | undefined;
+    const v = g.videos.find((x) => x.id === body.id);
     if (!v) return res.status(404).json({ error: 'الفيديو غير موجود.' });
     if (typeof body.name === 'string' && body.name.trim()) {
       v.name = body.name.trim().slice(0, 160);
@@ -320,7 +344,14 @@ async function createServer() {
   app.post('/api/gallery/remove', express.json({ limit: '64kb' }), (req, res) => {
     const body = req.body || {};
     const g = readGallery();
-    g.videos = g.videos.filter((v: { id: string }) => v.id !== body.id);
+    g.videos = g.videos.filter((v) => v.id !== body.id);
+    writeGallery(g);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/gallery/clear', (_req, res) => {
+    const g = readGallery();
+    g.videos = [];
     writeGallery(g);
     res.json({ ok: true });
   });
@@ -328,7 +359,7 @@ async function createServer() {
   app.post('/api/gallery/move', express.json({ limit: '64kb' }), (req, res) => {
     const body = req.body || {};
     const g = readGallery();
-    const v = g.videos.find((x: { id: string }) => x.id === body.id) as { category: string } | undefined;
+    const v = g.videos.find((x) => x.id === body.id);
     if (v && g.categories.some((c) => c.id === body.category)) {
       v.category = body.category;
     }
@@ -354,9 +385,144 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  // Chunked upload receiver (bypasses Cloud Run 32MB request body limit)
+  app.post(
+    '/api/upload/chunk',
+    express.raw({ type: '*/*', limit: '16mb' }),
+    (req, res) => {
+      try {
+        const uploadId = String(req.query.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        const index = Number(req.query.index);
+        if (!uploadId || !Number.isInteger(index) || index < 0) {
+          return res.status(400).json({ error: 'بيانات الجزء غير صالحة.' });
+        }
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const chunkFile = path.join(TMP_DIR, `chunk-${uploadId}-${index}`);
+        fs.writeFileSync(chunkFile, buf);
+        res.json({ ok: true, index, received: buf.length });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'تعذر حفظ جزء الملف.' });
+      }
+    },
+  );
+
+  // Assemble chunks -> optional FFmpeg compression -> Catbox (if requested with userhash) or direct server hosting
+  app.post('/api/upload/complete', express.json({ limit: '64kb' }), async (req, res) => {
+    const {
+      uploadId,
+      totalChunks,
+      name = 'video.mp4',
+      mime = 'video/mp4',
+      compress = true,
+      maxw = 1280,
+      crf = 26,
+      hostMode = 'auto',
+      userhash = '',
+    } = req.body || {};
+
+    const cleanId = String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const count = Number(totalChunks);
+    if (!cleanId || !Number.isInteger(count) || count <= 0 || count > 200) {
+      return res.status(400).json({ error: 'بيانات التجميع غير صالحة.' });
+    }
+
+    const rawPath = path.join(TMP_DIR, `raw-${cleanId}${path.extname(String(name)) || '.mp4'}`);
+    const outPath = path.join(TMP_DIR, `comp-${cleanId}.mp4`);
+
+    try {
+      const writeStream = fs.createWriteStream(rawPath);
+      for (let i = 0; i < count; i++) {
+        const chunkFile = path.join(TMP_DIR, `chunk-${cleanId}-${i}`);
+        if (!fs.existsSync(chunkFile)) {
+          writeStream.close();
+          throw new Error(`الجزء رقم ${i + 1} مفقود، يرجى إعادة المحاولة.`);
+        }
+        const chunkData = fs.readFileSync(chunkFile);
+        writeStream.write(chunkData);
+        try { fs.unlinkSync(chunkFile); } catch {}
+      }
+      await new Promise<void>((resolve, reject) => {
+        writeStream.end(() => resolve());
+        writeStream.on('error', reject);
+      });
+
+      const originalSize = fs.statSync(rawPath).size;
+      if (originalSize === 0) {
+        throw new Error('الملف فارغ.');
+      }
+
+      let finalFilePath = rawPath;
+      let finalSize = originalSize;
+
+      if (compress && FFMPEG_OK) {
+        const clampedMaxW = Math.min(1920, Math.max(320, Number(maxw) || 1280));
+        const clampedCrf = Math.min(35, Math.max(16, Number(crf) || 26));
+        await runFfmpeg(rawPath, outPath, clampedMaxW, clampedCrf);
+        if (fs.existsSync(outPath)) {
+          const compSize = fs.statSync(outPath).size;
+          if (compSize > 0 && compSize < originalSize) {
+            finalFilePath = outPath;
+            finalSize = compSize;
+          }
+        }
+      }
+
+      const baseUrl = getRequestBaseUrl(req);
+      let link = '';
+      let hostedOn = 'server';
+
+      if (hostMode === 'catbox' && String(userhash).trim()) {
+        try {
+          const buf = fs.readFileSync(finalFilePath);
+          link = await uploadToCatbox(buf, String(name), String(mime), String(userhash).trim());
+          hostedOn = 'catbox';
+        } catch {
+          const saved = saveLocalUpload(finalFilePath, String(name), baseUrl);
+          link = saved.link;
+          finalSize = saved.size;
+          hostedOn = 'server-fallback';
+        }
+      } else {
+        const saved = saveLocalUpload(finalFilePath, String(name), baseUrl);
+        link = saved.link;
+        finalSize = saved.size;
+      }
+
+      const entry = {
+        id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        name: String(name),
+        size: finalSize,
+        originalSize,
+        link,
+        host: hostedOn,
+        date: new Date().toISOString(),
+      };
+      const history = readHistory();
+      history.unshift({
+        id: entry.id,
+        name: entry.name,
+        size: entry.size,
+        link: entry.link,
+        date: entry.date,
+      });
+      writeHistory(history);
+
+      res.json(entry);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'فشلت معالجة الفيديو.' });
+    } finally {
+      try { fs.unlinkSync(rawPath); } catch {}
+      try { fs.unlinkSync(outPath); } catch {}
+      for (let i = 0; i < count; i++) {
+        try { fs.unlinkSync(path.join(TMP_DIR, `chunk-${cleanId}-${i}`)); } catch {}
+      }
+    }
+  });
+
+  // Direct single-request fallback with automatic local hosting if Catbox blocks Cloud IP
   app.post(
     '/api/upload',
-    express.raw({ type: '*/*', limit: '200mb' }),
+    express.raw({ type: '*/*', limit: '30mb' }),
     async (req, res) => {
       try {
         const name = decodeURIComponent(String(req.query.name || 'video.mp4'));
@@ -365,7 +531,17 @@ async function createServer() {
         const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
         if (!buf.length) return res.status(400).json({ error: 'الملف فارغ.' });
 
-        const link = await uploadToCatbox(buf, name, mime, userhash);
+        let link = '';
+        if (userhash) {
+          try {
+            link = await uploadToCatbox(buf, name, mime, userhash);
+          } catch {
+            link = saveLocalUpload(buf, name, getRequestBaseUrl(req)).link;
+          }
+        } else {
+          link = saveLocalUpload(buf, name, getRequestBaseUrl(req)).link;
+        }
+
         const entry = {
           id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
           name,
@@ -380,44 +556,6 @@ async function createServer() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'فشل الرفع.';
         res.status(500).json({ error: msg });
-      }
-    },
-  );
-
-  app.post(
-    '/api/compress',
-    express.raw({ type: '*/*', limit: '200mb' }),
-    async (req, res) => {
-      if (!FFMPEG_OK) {
-        return res.status(400).json({ error: 'أداة ffmpeg غير متاحة على الخادم.' });
-      }
-      const maxw = Math.min(1920, Math.max(320, parseInt(String(req.query.maxw || '1280'), 10) || 1280));
-      const crf = Math.min(35, Math.max(16, parseInt(String(req.query.crf || '26'), 10) || 26));
-      const name = decodeURIComponent(String(req.query.name || 'video.mp4'));
-      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (!buf.length) return res.status(400).json({ error: 'الملف فارغ.' });
-
-      const id = crypto.randomBytes(6).toString('hex');
-      const inFile = path.join(TMP_DIR, `${id}-in${path.extname(name) || '.mp4'}`);
-      const outFile = path.join(TMP_DIR, `${id}-out.mp4`);
-      fs.writeFileSync(inFile, buf);
-      try {
-        await runFfmpeg(inFile, outFile, maxw, crf);
-        const out = fs.readFileSync(outFile);
-        const useOut = out.length > 0 && out.length < buf.length;
-        const data = useOut ? out : buf;
-        res.setHeader('Content-Type', 'video/mp4');
-        res.setHeader('Content-Length', String(data.length));
-        res.setHeader('X-Original-Size', String(buf.length));
-        res.setHeader('X-New-Size', String(data.length));
-        res.setHeader('Cache-Control', 'no-store');
-        res.send(data);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'فشل الضغط.';
-        res.status(500).json({ error: msg });
-      } finally {
-        try { fs.unlinkSync(inFile); } catch {}
-        try { fs.unlinkSync(outFile); } catch {}
       }
     },
   );

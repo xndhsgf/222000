@@ -15,7 +15,8 @@ import { formatBytes } from '../utils/format';
 interface QueueItem {
   localId: string;
   file: File;
-  status: 'pending' | 'compressing' | 'uploading' | 'done' | 'error';
+  status: 'pending' | 'uploading' | 'processing' | 'done' | 'error';
+  progress: number;
   message?: string;
   originalSize: number;
   finalSize?: number;
@@ -32,6 +33,8 @@ interface UploadWorkspaceProps {
   onNotify: (msg: string) => void;
 }
 
+const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks (safe under Cloud Run 32MB limit)
+
 export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   categories,
   accent,
@@ -47,7 +50,8 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   const [crf, setCrf] = useState<number>(26);
   const [autoAddGallery, setAutoAddGallery] = useState<boolean>(true);
   const [targetCategory, setTargetCategory] = useState<string>('all');
-  const [showCatboxSettings, setShowCatboxSettings] = useState<boolean>(false);
+  const [showHostSettings, setShowHostSettings] = useState<boolean>(false);
+  const [hostMode, setHostMode] = useState<'auto' | 'catbox'>('auto');
   const [userhash, setUserhash] = useState<string>(() => localStorage.getItem('catbox_userhash') || '');
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [running, setRunning] = useState<boolean>(false);
@@ -71,6 +75,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
       localId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       file,
       status: 'pending',
+      progress: 0,
       originalSize: file.size,
     }));
 
@@ -79,49 +84,69 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
 
     for (const item of newItems) {
       try {
-        let blobToUpload: Blob = item.file;
-        let finalSize = item.file.size;
+        const totalChunks = Math.max(1, Math.ceil(item.file.size / CHUNK_SIZE));
+        const uploadId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-        if (compressEnabled && ffmpegAvailable && item.file.type.startsWith('video/')) {
-          setQueue((prev) =>
-            prev.map((q) => (q.localId === item.localId ? { ...q, status: 'compressing' } : q)),
-          );
-          const compRes = await fetch(
-            `/api/compress?name=${encodeURIComponent(item.file.name)}&maxw=${maxWidth}&crf=${crf}`,
+        setQueue((prev) =>
+          prev.map((q) => (q.localId === item.localId ? { ...q, status: 'uploading', progress: 0 } : q)),
+        );
+
+        for (let idx = 0; idx < totalChunks; idx++) {
+          const start = idx * CHUNK_SIZE;
+          const end = Math.min(item.file.size, start + CHUNK_SIZE);
+          const chunk = item.file.slice(start, end);
+
+          const chunkRes = await fetch(
+            `/api/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${idx}`,
             {
               method: 'POST',
-              body: item.file,
+              body: chunk,
             },
           );
-          if (!compRes.ok) {
-            const errJson = await compRes.json().catch(() => ({}));
-            throw new Error(errJson.error || 'فشل ضغط الفيديو');
+          if (!chunkRes.ok) {
+            const errJson = await chunkRes.json().catch(() => ({}));
+            throw new Error(errJson.error || `تعذر رفع الجزء ${idx + 1}`);
           }
-          blobToUpload = await compRes.blob();
-          finalSize = blobToUpload.size;
+
+          const pct = Math.round(((idx + 1) / totalChunks) * 100);
+          setQueue((prev) =>
+            prev.map((q) => (q.localId === item.localId ? { ...q, progress: pct } : q)),
+          );
         }
 
         setQueue((prev) =>
-          prev.map((q) =>
-            q.localId === item.localId ? { ...q, status: 'uploading', finalSize } : q,
-          ),
+          prev.map((q) => (q.localId === item.localId ? { ...q, status: 'processing' } : q)),
         );
 
-        const qs = new URLSearchParams({
-          name: item.file.name,
-          type: item.file.type || 'video/mp4',
-          userhash: userhash.trim(),
-        });
-        const upRes = await fetch(`/api/upload?${qs.toString()}`, {
+        const completeRes = await fetch('/api/upload/complete', {
           method: 'POST',
-          body: blobToUpload,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId,
+            totalChunks,
+            name: item.file.name,
+            mime: item.file.type || 'video/mp4',
+            compress: compressEnabled && ffmpegAvailable && item.file.type.startsWith('video/'),
+            maxw: maxWidth,
+            crf,
+            hostMode,
+            userhash: userhash.trim(),
+          }),
         });
-        const upData = await upRes.json();
-        if (!upRes.ok) {
-          throw new Error(upData.error || 'فشل الرفع إلى Catbox');
+
+        const upData = await completeRes.json();
+        if (!completeRes.ok) {
+          throw new Error(upData.error || 'تعذر إكمال رفع الفيديو');
         }
 
-        onUploaded(upData as HistoryEntry);
+        const finalSize = Number(upData.size) || item.file.size;
+        onUploaded({
+          id: upData.id,
+          name: upData.name,
+          size: finalSize,
+          link: upData.link,
+          date: upData.date,
+        });
 
         let added = false;
         if (autoAddGallery) {
@@ -148,6 +173,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
               ? {
                   ...q,
                   status: 'done',
+                  progress: 100,
                   finalSize,
                   link: upData.link,
                   addedToGallery: added,
@@ -276,7 +302,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
               اسحب الفيديوهات هنا أو اضغط للاختيار
             </h2>
             <p className="text-sm text-zinc-400">
-              يدعم رفع ملفات متعددة دفعة واحدة حتى 200 ميجابايت مع ضغط تلقائي عبر FFmpeg ورفع مباشر على Catbox
+              رفع مجزأ يدعم الفيديوهات الكبيرة مع ضغط تلقائي عبر FFmpeg وإنشاء رابط تشغيل مباشر فورًا
             </p>
           </div>
           <span
@@ -357,27 +383,54 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
 
             <button
               type="button"
-              onClick={() => setShowCatboxSettings((v) => !v)}
+              onClick={() => setShowHostSettings((v) => !v)}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200"
             >
-              <span>إعدادات حساب Catbox (اختياري)</span>
-              {showCatboxSettings ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+              <span>خيارات الاستضافة و Catbox</span>
+              {showHostSettings ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
             </button>
           </div>
 
-          {showCatboxSettings && (
-            <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                كود الحساب (userhash) — اتركه فارغًا للرفع العام بدون حساب
-              </label>
-              <input
-                type="text"
-                value={userhash}
-                onChange={(e) => updateUserhash(e.target.value)}
-                placeholder="مثال: a1b2c3d4e5f6..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none font-mono-num"
-                dir="ltr"
-              />
+          {showHostSettings && (
+            <div className="mt-4 space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+              <div className="flex flex-wrap gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="hostMode"
+                    checked={hostMode === 'auto'}
+                    onChange={() => setHostMode('auto')}
+                    className="accent-emerald-400"
+                  />
+                  <span>استضافة الموقع المباشرة (مضمونة ومباشرة)</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="hostMode"
+                    checked={hostMode === 'catbox'}
+                    onChange={() => setHostMode('catbox')}
+                    className="accent-emerald-400"
+                  />
+                  <span>Catbox (مع كود الحساب، والرجوع للموقع تلقائيًا إذا تعذر)</span>
+                </label>
+              </div>
+
+              {hostMode === 'catbox' && (
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    كود الحساب (userhash) في Catbox
+                  </label>
+                  <input
+                    type="text"
+                    value={userhash}
+                    onChange={(e) => updateUserhash(e.target.value)}
+                    placeholder="مثال: a1b2c3d4e5f6..."
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none font-mono-num"
+                    dir="ltr"
+                  />
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -405,7 +458,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
                   key={item.localId}
                   className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
                 >
-                  <div className="min-w-0 space-y-1">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="truncate text-sm font-medium text-zinc-100">{item.file.name}</div>
                     <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
                       <span className="font-mono-num">{formatBytes(item.originalSize)}</span>
@@ -420,18 +473,27 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>
                         {item.status === 'pending' && 'في الانتظار'}
-                        {item.status === 'compressing' && 'جاري الضغط عبر FFmpeg...'}
-                        {item.status === 'uploading' && 'جاري الرفع إلى Catbox...'}
-                        {item.status === 'done' && 'تم الرفع بنجاح'}
+                        {item.status === 'uploading' && `جاري الرفع (${item.progress}%)`}
+                        {item.status === 'processing' && 'جاري الضغط وتجهيز الرابط...'}
+                        {item.status === 'done' && 'تم التجهيز بنجاح'}
                         {item.status === 'error' && (
                           <span className="text-rose-400">{item.message || 'فشلت العملية'}</span>
                         )}
                       </span>
                     </div>
+
+                    {item.status === 'uploading' && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                        <div
+                          className="h-full transition-all duration-200"
+                          style={{ width: `${item.progress}%`, backgroundColor: accent }}
+                        />
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    {(item.status === 'compressing' || item.status === 'uploading') && (
+                    {(item.status === 'uploading' || item.status === 'processing') && (
                       <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />
                     )}
                     {item.link && (
@@ -446,7 +508,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
                           ) : (
                             <Copy className="h-3.5 w-3.5" />
                           )}
-                          <span>نسخ</span>
+                          <span>نسخ الرابط</span>
                         </button>
                         {!item.addedToGallery ? (
                           <button

@@ -6,6 +6,7 @@ interface SettingsWorkspaceProps {
   gallery: GalleryData;
   clientGalleryUrl: string;
   onSaveSettings: (patch: Partial<GalleryData>) => Promise<void>;
+  onClearGallery: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -15,6 +16,7 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   gallery,
   clientGalleryUrl,
   onSaveSettings,
+  onClearGallery,
   onNotify,
 }) => {
   const [title, setTitle] = useState(gallery.title);
@@ -27,6 +29,8 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
   const [newCategoryName, setNewCategoryName] = useState('');
   const [saving, setSaving] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
 
   const handleAddCategory = () => {
     const trimmed = newCategoryName.trim();
@@ -260,6 +264,50 @@ export const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({
             <Download className="h-4 w-4" />
             <span>تحميل gallery.html</span>
           </a>
+        </div>
+
+        <div className="space-y-3 rounded-2xl border border-rose-900/50 bg-[#111114] p-6">
+          <h3 className="font-display text-base font-bold text-rose-300">إدارة محتوى المعرض</h3>
+          <p className="text-xs leading-relaxed text-zinc-400">
+            حذف جميع الفيديوهات والمنتجات الحالية ({gallery.videos.length}) لتبدأ بتعبئة المعرض من جديد.
+          </p>
+          {confirmClearAll ? (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={clearingAll}
+                onClick={async () => {
+                  setClearingAll(true);
+                  try {
+                    await onClearGallery();
+                    setConfirmClearAll(false);
+                  } finally {
+                    setClearingAll(false);
+                  }
+                }}
+                className="flex-1 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                {clearingAll ? 'جاري الحذف...' : 'تأكيد حذف الكل نهائيًا'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(false)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs text-zinc-300 hover:bg-zinc-800"
+              >
+                إلغاء
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={gallery.videos.length === 0}
+              onClick={() => setConfirmClearAll(true)}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-rose-900/70 bg-rose-950/30 px-4 py-2.5 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-950/60 disabled:opacity-40"
+            >
+              <Trash2 className="h-4 w-4" />
+              <span>حذف جميع الفيديوهات ({gallery.videos.length})</span>
+            </button>
+          )}
         </div>
       </aside>
     </div>

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ExternalLink, MessageCircle } from 'lucide-react';
+import { ExternalLink, MessageCircle, Trash2 } from 'lucide-react';
 import { ClientGalleryView } from './components/ClientGalleryView';
 import { HistoryWorkspace } from './components/HistoryWorkspace';
 import { SettingsWorkspace } from './components/SettingsWorkspace';
@@ -29,6 +29,7 @@ export default function App() {
   const [lightboxList, setLightboxList] = useState<GalleryVideo[]>([]);
   const [toast, setToast] = useState<string>('');
   const [adminEditMode, setAdminEditMode] = useState<boolean>(false);
+  const [confirmClearAll, setConfirmClearAll] = useState<boolean>(false);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -150,6 +151,15 @@ export default function App() {
       const updated = (await res.json()) as GalleryData;
       setGallery(updated);
       document.title = updated.title || 'معرض الأعمال';
+    }
+  };
+
+  const handleClearGallery = async () => {
+    const res = await fetch('/api/gallery/clear', { method: 'POST' });
+    if (res.ok) {
+      setGallery((prev) => (prev ? { ...prev, videos: [] } : prev));
+      setConfirmClearAll(false);
+      notify('تم حذف جميع الفيديوهات من المعرض');
     }
   };
 
@@ -322,18 +332,50 @@ export default function App() {
                   <p className="text-xs text-zinc-400">
                     وضع الاستوديو: يمكنك تشغيل الفيديوهات أو تفعيل وضع التعديل لتغيير التصنيفات والأسماء أو الحذف.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setAdminEditMode((v) => !v)}
-                    className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      adminEditMode
-                        ? 'border-transparent text-zinc-950 font-semibold'
-                        : 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800'
-                    }`}
-                    style={adminEditMode ? { backgroundColor: accent } : undefined}
-                  >
-                    {adminEditMode ? 'إنهاء وضع التعديل' : 'تعديل وترتيب المعرض'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {gallery.videos.length > 0 && (
+                      confirmClearAll ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleClearGallery}
+                            className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap"
+                          >
+                            تأكيد حذف الكل ({gallery.videos.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearAll(false)}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 whitespace-nowrap"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearAll(true)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-900/70 bg-rose-950/30 px-3.5 py-1.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-950/60 whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>حذف جميع المنتجات</span>
+                        </button>
+                      )
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setAdminEditMode((v) => !v)}
+                      className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        adminEditMode
+                          ? 'border-transparent text-zinc-950 font-semibold'
+                          : 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800'
+                      }`}
+                      style={adminEditMode ? { backgroundColor: accent } : undefined}
+                    >
+                      {adminEditMode ? 'إنهاء وضع التعديل' : 'تعديل وترتيب المعرض'}
+                    </button>
+                  </div>
                 </div>
 
                 <ClientGalleryView
@@ -384,6 +426,7 @@ export default function App() {
                 gallery={gallery}
                 clientGalleryUrl={clientGalleryUrl}
                 onSaveSettings={handleSaveSettings}
+                onClearGallery={handleClearGallery}
                 onNotify={notify}
               />
             )}
