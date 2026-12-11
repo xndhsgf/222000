@@ -398,6 +398,7 @@ export default function App() {
                 categories={gallery.categories}
                 accent={accent}
                 ffmpegAvailable={serverInfo.ffmpegAvailable}
+                isVercel={serverInfo.isVercel}
                 onUploaded={(entry) => setHistory((prev) => [entry, ...prev])}
                 onVideoAdded={(video) =>
                   setGallery((prev) => (prev ? { ...prev, videos: [video, ...prev.videos] } : prev))

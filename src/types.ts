@@ -31,5 +31,6 @@ export interface HistoryEntry {
 
 export interface ServerInfo {
   ffmpegAvailable: boolean;
+  isVercel?: boolean;
   appUrl: string;
 }

@@ -301,6 +301,98 @@ async function uploadToCatbox(buf: Buffer, filename: string, mime: string, userh
   return text;
 }
 
+async function uploadToPomf(buf: Buffer, filename: string, mime: string): Promise<string> {
+  const fd = new FormData();
+  const safeName = /\.[a-z0-9]+$/i.test(filename) ? filename : `${filename}.mp4`;
+  fd.append('files[]', new Blob([new Uint8Array(buf)], { type: mime || 'video/mp4' }), safeName);
+
+  const r = await fetch('https://pomf2.lain.la/upload.php', {
+    method: 'POST',
+    body: fd,
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+  });
+  const json = (await r.json().catch(() => null)) as {
+    success?: boolean;
+    files?: Array<{ url?: string }>;
+    description?: string;
+  } | null;
+  const url = json?.files?.[0]?.url;
+  if (!r.ok || !json?.success || !url) {
+    throw new Error(json?.description || `تعذر الرفع على pomf2 (${r.status})`);
+  }
+  return url;
+}
+
+async function uploadToQuax(buf: Buffer, filename: string, mime: string): Promise<string> {
+  const fd = new FormData();
+  const safeName = /\.[a-z0-9]+$/i.test(filename) ? filename : `${filename}.mp4`;
+  fd.append('files[]', new Blob([new Uint8Array(buf)], { type: mime || 'video/mp4' }), safeName);
+
+  const r = await fetch('https://qu.ax/upload.php', {
+    method: 'POST',
+    body: fd,
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+  });
+  const json = (await r.json().catch(() => null)) as {
+    success?: boolean;
+    files?: Array<{ url?: string }>;
+  } | null;
+  const url = json?.files?.[0]?.url;
+  if (!r.ok || !json?.success || !url) {
+    throw new Error(`تعذر الرفع على qu.ax (${r.status})`);
+  }
+  return url;
+}
+
+async function uploadToBestHost(
+  filePathOrBuffer: string | Buffer,
+  filename: string,
+  mime: string,
+  hostMode: string,
+  userhash: string,
+  baseUrl: string,
+): Promise<{ link: string; size: number; host: string }> {
+  const buf = Buffer.isBuffer(filePathOrBuffer) ? filePathOrBuffer : fs.readFileSync(filePathOrBuffer);
+  const errors: string[] = [];
+
+  if (hostMode === 'catbox' && userhash.trim()) {
+    try {
+      const link = await uploadToCatbox(buf, filename, mime, userhash.trim());
+      return { link, size: buf.length, host: 'catbox' };
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : 'catbox');
+    }
+  }
+
+  try {
+    const link = await uploadToCatbox(buf, filename, mime, userhash.trim());
+    return { link, size: buf.length, host: 'catbox' };
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : 'catbox');
+  }
+
+  try {
+    const link = await uploadToPomf(buf, filename, mime);
+    return { link, size: buf.length, host: 'pomf2' };
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : 'pomf2');
+  }
+
+  try {
+    const link = await uploadToQuax(buf, filename, mime);
+    return { link, size: buf.length, host: 'quax' };
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : 'quax');
+  }
+
+  if (!isVercel) {
+    const saved = saveLocalUpload(buf, filename, baseUrl);
+    return { link: saved.link, size: saved.size, host: 'server' };
+  }
+
+  throw new Error(`تعذر رفع الفيديو على روابط الاستضافة الخارجية (${errors.join(' / ')})`);
+}
+
 function saveLocalUpload(filePathOrBuffer: string | Buffer, originalName: string, baseUrl: string) {
   const ext = path.extname(originalName).toLowerCase() || '.mp4';
   const safeExt = /\.(mp4|mov|webm|mkv|m4v)$/.test(ext) ? ext : '.mp4';
@@ -390,11 +482,11 @@ const app = express();
 app.use(['/uploads', '/api/uploads'], express.static(uploadsDir, { maxAge: '7d', acceptRanges: true }));
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, t: Date.now(), ffmpegAvailable: ffmpegOk });
+  res.json({ ok: true, t: Date.now(), ffmpegAvailable: ffmpegOk, isVercel });
 });
 
 app.get('/api/info', (req, res) => {
-  res.json({ ffmpegAvailable: ffmpegOk, appUrl: getRequestBaseUrl(req) });
+  res.json({ ffmpegAvailable: ffmpegOk, isVercel, appUrl: getRequestBaseUrl(req) });
 });
 
 app.get('/api/gallery', (_req, res) => {
@@ -582,33 +674,22 @@ app.post('/api/upload/complete', express.json({ limit: '64kb' }), async (req, re
     }
 
     const baseUrl = getRequestBaseUrl(req);
-    let link = '';
-    let hostedOn = 'server';
-
-    if (hostMode === 'catbox') {
-      try {
-        const buf = fs.readFileSync(finalFilePath);
-        link = await uploadToCatbox(buf, String(name), String(mime), String(userhash).trim());
-        hostedOn = 'catbox';
-      } catch {
-        const saved = saveLocalUpload(finalFilePath, String(name), baseUrl);
-        link = saved.link;
-        finalSize = saved.size;
-        hostedOn = 'server-fallback';
-      }
-    } else {
-      const saved = saveLocalUpload(finalFilePath, String(name), baseUrl);
-      link = saved.link;
-      finalSize = saved.size;
-    }
+    const uploaded = await uploadToBestHost(
+      finalFilePath,
+      String(name),
+      String(mime),
+      String(hostMode),
+      String(userhash),
+      baseUrl,
+    );
 
     const entry = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       name: String(name),
-      size: finalSize,
+      size: uploaded.size,
       originalSize,
-      link,
-      host: hostedOn,
+      link: uploaded.link,
+      host: uploaded.host,
       date: new Date().toISOString(),
     };
     const history = readHistory();
@@ -638,29 +719,46 @@ app.post('/api/upload', express.raw({ type: '*/*', limit: '30mb' }), async (req,
     const name = decodeURIComponent(String(req.query.name || 'video.mp4'));
     const mime = String(req.query.type || 'application/octet-stream');
     const userhash = String(req.query.userhash || '').trim();
-    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    if (!buf.length) return res.status(400).json({ error: 'الملف فارغ.' });
+    const hostMode = String(req.query.hostMode || 'auto').trim();
 
-    let link = '';
-    if (userhash) {
-      try {
-        link = await uploadToCatbox(buf, name, mime, userhash);
-      } catch {
-        link = saveLocalUpload(buf, name, getRequestBaseUrl(req)).link;
-      }
+    let buf: Buffer;
+    if (Buffer.isBuffer(req.body)) {
+      buf = req.body;
+    } else if (req.body instanceof Uint8Array) {
+      buf = Buffer.from(req.body);
+    } else if (typeof req.body === 'string') {
+      buf = Buffer.from(req.body, 'binary');
     } else {
-      link = saveLocalUpload(buf, name, getRequestBaseUrl(req)).link;
+      buf = Buffer.alloc(0);
     }
+
+    if (!buf.length) return res.status(400).json({ error: 'الملف فارغ أو لم يصل بشكل صحيح.' });
+
+    const uploaded = await uploadToBestHost(
+      buf,
+      name,
+      mime,
+      hostMode,
+      userhash,
+      getRequestBaseUrl(req),
+    );
 
     const entry = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       name,
-      size: buf.length,
-      link,
+      size: uploaded.size,
+      link: uploaded.link,
+      host: uploaded.host,
       date: new Date().toISOString(),
     };
     const history = readHistory();
-    history.unshift(entry);
+    history.unshift({
+      id: entry.id,
+      name: entry.name,
+      size: entry.size,
+      link: entry.link,
+      date: entry.date,
+    });
     writeHistory(history);
     res.json(entry);
   } catch (err) {

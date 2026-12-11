@@ -28,6 +28,7 @@ interface UploadWorkspaceProps {
   categories: GalleryCategory[];
   accent: string;
   ffmpegAvailable: boolean;
+  isVercel?: boolean;
   onUploaded: (entry: HistoryEntry) => void;
   onVideoAdded: (video: GalleryVideo) => void;
   onNotify: (msg: string) => void;
@@ -39,6 +40,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   categories,
   accent,
   ffmpegAvailable,
+  isVercel = false,
   onUploaded,
   onVideoAdded,
   onNotify,
@@ -84,59 +86,91 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
 
     for (const item of newItems) {
       try {
-        const totalChunks = Math.max(1, Math.ceil(item.file.size / CHUNK_SIZE));
-        const uploadId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const shouldCompress = compressEnabled && ffmpegAvailable && item.file.type.startsWith('video/');
+        const useDirectSingleRequest = isVercel || (!shouldCompress && item.file.size <= 3.5 * 1024 * 1024);
 
-        setQueue((prev) =>
-          prev.map((q) => (q.localId === item.localId ? { ...q, status: 'uploading', progress: 0 } : q)),
-        );
+        let upData: { id: string; name: string; size: number; link: string; date: string };
 
-        for (let idx = 0; idx < totalChunks; idx++) {
-          const start = idx * CHUNK_SIZE;
-          const end = Math.min(item.file.size, start + CHUNK_SIZE);
-          const chunk = item.file.slice(start, end);
-
-          const chunkRes = await fetch(
-            `/api/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${idx}`,
-            {
-              method: 'POST',
-              body: chunk,
-            },
-          );
-          if (!chunkRes.ok) {
-            const errJson = await chunkRes.json().catch(() => ({}));
-            throw new Error(errJson.error || `تعذر رفع الجزء ${idx + 1}`);
+        if (useDirectSingleRequest) {
+          if (isVercel && item.file.size > 4.2 * 1024 * 1024) {
+            throw new Error('الحد الأقصى للرفع على Vercel هو 4.2 ميجابايت للملف الواحد. اضغط الملف أولًا أو ارفعه عبر نسخة AI Studio.');
           }
-
-          const pct = Math.round(((idx + 1) / totalChunks) * 100);
           setQueue((prev) =>
-            prev.map((q) => (q.localId === item.localId ? { ...q, progress: pct } : q)),
+            prev.map((q) => (q.localId === item.localId ? { ...q, status: 'uploading', progress: 50 } : q)),
           );
-        }
-
-        setQueue((prev) =>
-          prev.map((q) => (q.localId === item.localId ? { ...q, status: 'processing' } : q)),
-        );
-
-        const completeRes = await fetch('/api/upload/complete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            uploadId,
-            totalChunks,
+          const qs = new URLSearchParams({
             name: item.file.name,
-            mime: item.file.type || 'video/mp4',
-            compress: compressEnabled && ffmpegAvailable && item.file.type.startsWith('video/'),
-            maxw: maxWidth,
-            crf,
+            type: item.file.type || 'video/mp4',
             hostMode,
             userhash: userhash.trim(),
-          }),
-        });
+          });
+          const upRes = await fetch(`/api/upload?${qs.toString()}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: item.file,
+          });
+          const parsed = await upRes.json().catch(() => ({}));
+          if (!upRes.ok) {
+            throw new Error(parsed.error || `فشل الرفع (${upRes.status})`);
+          }
+          upData = parsed;
+        } else {
+          const totalChunks = Math.max(1, Math.ceil(item.file.size / CHUNK_SIZE));
+          const uploadId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-        const upData = await completeRes.json();
-        if (!completeRes.ok) {
-          throw new Error(upData.error || 'تعذر إكمال رفع الفيديو');
+          setQueue((prev) =>
+            prev.map((q) => (q.localId === item.localId ? { ...q, status: 'uploading', progress: 0 } : q)),
+          );
+
+          for (let idx = 0; idx < totalChunks; idx++) {
+            const start = idx * CHUNK_SIZE;
+            const end = Math.min(item.file.size, start + CHUNK_SIZE);
+            const chunk = item.file.slice(start, end);
+
+            const chunkRes = await fetch(
+              `/api/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${idx}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: chunk,
+              },
+            );
+            if (!chunkRes.ok) {
+              const errJson = await chunkRes.json().catch(() => ({}));
+              throw new Error(errJson.error || `تعذر رفع الجزء ${idx + 1}`);
+            }
+
+            const pct = Math.round(((idx + 1) / totalChunks) * 100);
+            setQueue((prev) =>
+              prev.map((q) => (q.localId === item.localId ? { ...q, progress: pct } : q)),
+            );
+          }
+
+          setQueue((prev) =>
+            prev.map((q) => (q.localId === item.localId ? { ...q, status: 'processing' } : q)),
+          );
+
+          const completeRes = await fetch('/api/upload/complete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              uploadId,
+              totalChunks,
+              name: item.file.name,
+              mime: item.file.type || 'video/mp4',
+              compress: shouldCompress,
+              maxw: maxWidth,
+              crf,
+              hostMode,
+              userhash: userhash.trim(),
+            }),
+          });
+
+          const parsed = await completeRes.json().catch(() => ({}));
+          if (!completeRes.ok) {
+            throw new Error(parsed.error || 'تعذر إكمال رفع الفيديو');
+          }
+          upData = parsed;
         }
 
         const finalSize = Number(upData.size) || item.file.size;
