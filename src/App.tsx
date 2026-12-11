@@ -1,20 +1,23 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Code2,
   ExternalLink,
   Layers,
   Menu,
   MessageCircle,
+  RefreshCw,
   ShoppingBag,
   Trash2,
   X,
 } from 'lucide-react';
 import { ClientGalleryView } from './components/ClientGalleryView';
+import { CodeSyncModal } from './components/CodeSyncModal';
 import { GiftCartDrawer } from './components/GiftCartDrawer';
 import { HistoryWorkspace } from './components/HistoryWorkspace';
 import { SettingsWorkspace } from './components/SettingsWorkspace';
 import { UploadWorkspace } from './components/UploadWorkspace';
 import { VideoLightbox } from './components/VideoLightbox';
-import type { GalleryData, GalleryVideo, HistoryEntry, ServerInfo } from './types';
+import type { GalleryData, GalleryMeta, GalleryVideo, HistoryEntry, ServerInfo } from './types';
 import { formatWhatsAppHref } from './utils/format';
 
 type StudioTab = 'gallery' | 'upload' | 'history' | 'settings';
@@ -42,6 +45,13 @@ export default function App() {
   const [confirmClearAll, setConfirmClearAll] = useState<boolean>(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
   const [cartOpen, setCartOpen] = useState<boolean>(false);
+  const [codeModalOpen, setCodeModalOpen] = useState<boolean>(false);
+  const [sessionChangeCount, setSessionChangeCount] = useState<number>(0);
+  const [sessionSyncBannerOpen, setSessionSyncBannerOpen] = useState<boolean>(false);
+  const [lastSessionChangeNote, setLastSessionChangeNote] = useState<string>('');
+  const [remoteUpdateAvailable, setRemoteUpdateAvailable] = useState<GalleryMeta | null>(null);
+  const [refreshingRemote, setRefreshingRemote] = useState<boolean>(false);
+  const knownVersionRef = useRef<number>(0);
   const [cartIdsList, setCartIdsList] = useState<string[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('gift_cart_ids') || '[]');
@@ -58,13 +68,45 @@ export default function App() {
     }, 2600);
   }, []);
 
+  const broadcastSync = useCallback((version: number) => {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('ahmed_gallery_sync');
+        ch.postMessage({ type: 'gallery-updated', version });
+        ch.close();
+      }
+    } catch {}
+  }, []);
+
+  const notifyMutation = useCallback(
+    async (note: string) => {
+      setSessionChangeCount((c) => c + 1);
+      setLastSessionChangeNote(note);
+      setSessionSyncBannerOpen(true);
+      try {
+        const res = await fetch('/api/gallery/meta');
+        if (res.ok) {
+          const meta = (await res.json()) as GalleryMeta;
+          knownVersionRef.current = meta.version;
+          broadcastSync(meta.version);
+          return;
+        }
+      } catch {}
+      const fallbackVersion = Date.now();
+      knownVersionRef.current = fallbackVersion;
+      broadcastSync(fallbackVersion);
+    },
+    [broadcastSync],
+  );
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [gRes, infoRes, hRes] = await Promise.all([
+      const [gRes, infoRes, metaRes, hRes] = await Promise.all([
         fetch('/api/gallery'),
         fetch('/api/info'),
+        fetch('/api/gallery/meta'),
         isClientRoute ? Promise.resolve(null) : fetch('/api/history'),
       ]);
       if (!gRes.ok) throw new Error('تعذر تحميل بيانات المعرض');
@@ -75,9 +117,14 @@ export default function App() {
       if (infoRes.ok) {
         setServerInfo((await infoRes.json()) as ServerInfo);
       }
+      if (metaRes.ok) {
+        const meta = (await metaRes.json()) as GalleryMeta;
+        knownVersionRef.current = meta.version;
+      }
       if (hRes && hRes.ok) {
         setHistory((await hRes.json()) as HistoryEntry[]);
       }
+      setRemoteUpdateAvailable(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'حدث خطأ في الاتصال بالخادم');
     } finally {
@@ -85,9 +132,70 @@ export default function App() {
     }
   }, [isClientRoute]);
 
+  const refreshGalleryNow = useCallback(async () => {
+    setRefreshingRemote(true);
+    try {
+      const [gRes, metaRes] = await Promise.all([
+        fetch('/api/gallery'),
+        fetch('/api/gallery/meta'),
+      ]);
+      if (gRes.ok) {
+        const gData = (await gRes.json()) as GalleryData;
+        setGallery(gData);
+        document.title = gData.title || 'موقع ديزاين أحمد';
+      }
+      if (metaRes.ok) {
+        const meta = (await metaRes.json()) as GalleryMeta;
+        knownVersionRef.current = meta.version;
+      }
+      setRemoteUpdateAvailable(null);
+      notify('تم تحديث المعرض بأحدث التغييرات');
+    } finally {
+      setRefreshingRemote(false);
+    }
+  }, [notify]);
+
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    const checkForUpdates = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const res = await fetch('/api/gallery/meta');
+        if (!res.ok) return;
+        const meta = (await res.json()) as GalleryMeta;
+        if (knownVersionRef.current > 0 && meta.version > knownVersionRef.current) {
+          setRemoteUpdateAvailable(meta);
+        }
+      } catch {}
+    };
+
+    const timer = window.setInterval(checkForUpdates, 12000);
+    window.addEventListener('focus', checkForUpdates);
+
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('ahmed_gallery_sync');
+        channel.onmessage = (ev) => {
+          const nextVer = Number(ev.data?.version || 0);
+          if (nextVer > knownVersionRef.current) {
+            checkForUpdates();
+          }
+        };
+      }
+    } catch {}
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', checkForUpdates);
+      try {
+        channel?.close();
+      } catch {}
+    };
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('gift_cart_ids', JSON.stringify(cartIdsList));
@@ -127,6 +235,7 @@ export default function App() {
           : prev,
       );
       notify('تم تحديث التصنيف');
+      notifyMutation('تم تعديل تصنيف فيديو');
     }
   };
 
@@ -143,6 +252,7 @@ export default function App() {
           : prev,
       );
       notify('تم تعديل اسم الفيديو');
+      notifyMutation(`تم تعديل اسم: ${name}`);
     }
   };
 
@@ -158,6 +268,7 @@ export default function App() {
       );
       setCartIdsList((prev) => prev.filter((x) => x !== id));
       notify('تم حذف الفيديو من المعرض');
+      notifyMutation('تم حذف فيديو من المعرض');
     }
   };
 
@@ -176,6 +287,7 @@ export default function App() {
       const added = (await res.json()) as GalleryVideo;
       setGallery((prev) => (prev ? { ...prev, videos: [added, ...prev.videos] } : prev));
       notify('تمت إضافة الفيديو إلى المعرض');
+      notifyMutation(`تمت إضافة فيديو: ${added.name}`);
     }
   };
 
@@ -197,6 +309,7 @@ export default function App() {
       const updated = (await res.json()) as GalleryData;
       setGallery(updated);
       document.title = updated.title || 'موقع ديزاين أحمد';
+      notifyMutation('تم تحديث إعدادات وتصنيفات المعرض');
     }
   };
 
@@ -207,6 +320,7 @@ export default function App() {
       setCartIdsList([]);
       setConfirmClearAll(false);
       notify('تم حذف جميع الفيديوهات من المعرض');
+      notifyMutation('تم تفريغ المعرض');
     }
   };
 
@@ -496,6 +610,68 @@ export default function App() {
         </header>
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-7 sm:px-6 lg:px-8">
+          {remoteUpdateAvailable && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-[#16151c] px-4 py-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <RefreshCw className="h-4 w-4 shrink-0" style={{ color: accent }} />
+                <p className="text-xs font-medium text-zinc-100 truncate">
+                  يوجد تحديث جديد متاح في المعرض ({remoteUpdateAvailable.lastChangeNote} ·{' '}
+                  <span className="font-mono-num">{remoteUpdateAvailable.count}</span> فيديو)
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={refreshGalleryNow}
+                  disabled={refreshingRemote}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                  style={{ backgroundColor: accent }}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingRemote ? 'animate-spin' : ''}`} />
+                  <span>تحديث العرض الآن</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRemoteUpdateAvailable(null)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white"
+                  aria-label="إغلاق تنبيه التحديث"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!isClientRoute && sessionSyncBannerOpen && sessionChangeCount > 0 && tab !== 'upload' && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-700/80 bg-[#121218] px-4 py-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Code2 className="h-4 w-4 shrink-0" style={{ color: accent }} />
+                <p className="text-xs text-zinc-200 truncate">
+                  تم رصد <span className="font-mono-num font-bold">{sessionChangeCount}</span> تغييرات جديدة ({lastSessionChangeNote}) وتحديث أكواد المشروع.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCodeModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition-opacity hover:opacity-90 whitespace-nowrap"
+                  style={{ backgroundColor: accent }}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  <span>تحديث الأكواد والتصدير</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSessionSyncBannerOpen(false)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white"
+                  aria-label="إخفاء الشريط"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {isClientRoute ? (
             <ClientGalleryView
               gallery={gallery}
@@ -516,9 +692,20 @@ export default function App() {
                 <div className="space-y-6">
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800/80 bg-[#121218] px-4 py-3">
                     <p className="text-xs text-zinc-400">
-                      وضع الإدارة: استعرض الأعمال، فعّل التعديل لفرز التصنيفات، أو امسح المنتجات دفعة واحدة.
+                      وضع الإدارة: استعرض الأعمال، فعّل التعديل لفرز التصنيفات، أو استعرض تحديثات الأكواد.
                     </p>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setCodeModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 hover:text-white whitespace-nowrap shrink-0"
+                      >
+                        <Code2 className="h-3.5 w-3.5" style={{ color: accent }} />
+                        <span>
+                          تحديث الأكواد{sessionChangeCount > 0 ? ` (${sessionChangeCount})` : ''}
+                        </span>
+                      </button>
+
                       {gallery.videos.length > 0 && (
                         confirmClearAll ? (
                           <div className="flex items-center gap-1.5">
@@ -590,9 +777,12 @@ export default function App() {
                   ffmpegAvailable={serverInfo.ffmpegAvailable}
                   isVercel={serverInfo.isVercel}
                   onUploaded={(entry) => setHistory((prev) => [entry, ...prev])}
-                  onVideoAdded={(video) =>
-                    setGallery((prev) => (prev ? { ...prev, videos: [video, ...prev.videos] } : prev))
-                  }
+                  onVideoAdded={(video) => {
+                    setGallery((prev) => (prev ? { ...prev, videos: [video, ...prev.videos] } : prev));
+                    notifyMutation(`تمت إضافة فيديو: ${video.name}`);
+                  }}
+                  onOpenGallery={() => setTab('gallery')}
+                  onOpenCodeSync={() => setCodeModalOpen(true)}
                   onNotify={notify}
                 />
               )}
@@ -674,6 +864,13 @@ export default function App() {
         onToggleCart={handleToggleCart}
         onClose={() => setLightboxVideo(null)}
         onSelect={(v) => setLightboxVideo(v)}
+      />
+
+      <CodeSyncModal
+        open={codeModalOpen}
+        accent={accent}
+        onClose={() => setCodeModalOpen(false)}
+        onNotify={notify}
       />
 
       {toast && (

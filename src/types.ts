@@ -34,3 +34,21 @@ export interface ServerInfo {
   isVercel?: boolean;
   appUrl: string;
 }
+
+export interface GalleryMeta {
+  version: number;
+  updatedAt: string;
+  count: number;
+  lastChangeNote: string;
+  autoSyncedToCode: boolean;
+}
+
+export interface GalleryCodePayload {
+  json: string;
+  tsSnippet: string;
+  updatedAt: string;
+  count: number;
+  lastChangeNote: string;
+  autoSyncedToCode: boolean;
+}
+

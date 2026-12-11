@@ -35,6 +35,15 @@ export interface HistoryItem {
   date: string;
 }
 
+export interface GalleryMeta {
+  version: number;
+  updatedAt: string;
+  count: number;
+  lastChangeNote: string;
+  autoSyncedToCode: boolean;
+}
+
+// <SEED_GALLERY_START>
 const EMBEDDED_SEED_GALLERY: GalleryData = {
   title: 'موقع ديزاين أحمد',
   subtitle: 'معرض أعمالي — فيديوهات ومونتاج',
@@ -123,6 +132,7 @@ const EMBEDDED_SEED_GALLERY: GalleryData = {
     { id: 'mxjar47hswhv', name: 'dddccc.137.mp4', link: 'https://files.catbox.moe/lnzbe0.mp4', size: 196178, category: 'all', date: '2026-12-11T18:05:45.869Z' },
   ],
 };
+// <SEED_GALLERY_END>
 
 const EMBEDDED_SEED_HISTORY: HistoryItem[] = [
   {
@@ -164,6 +174,10 @@ const uploadsDir = path.join(writableBase, 'uploads');
 const tmpDir = isVercel ? '/tmp/video-gallery-tmp' : path.join(rootDir, 'tmp');
 const galleryFile = path.join(writableBase, 'gallery.json');
 const historyFile = path.join(writableBase, 'history.json');
+const metaFile = path.join(writableBase, 'meta.json');
+const apiSeedFile = path.join(rootDir, 'api', '[...all].ts');
+const SEED_START_MARKER = '// <SEED_' + 'GALLERY_START>';
+const SEED_END_MARKER = '// <SEED_' + 'GALLERY_END>';
 
 fs.mkdirSync(writableBase, { recursive: true });
 fs.mkdirSync(uploadsDir, { recursive: true });
@@ -218,8 +232,63 @@ function readGallery(): GalleryData {
   return g;
 }
 
-function writeGallery(g: unknown) {
+function syncSeedCodeFile(g: GalleryData): boolean {
+  if (isVercel) return false;
+  try {
+    if (!fs.existsSync(apiSeedFile)) return false;
+    const content = fs.readFileSync(apiSeedFile, 'utf8');
+    const startIdx = content.indexOf(SEED_START_MARKER);
+    const endIdx = content.indexOf(SEED_END_MARKER);
+    if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return false;
+
+    const replacement = `${SEED_START_MARKER}\nconst EMBEDDED_SEED_GALLERY: GalleryData = ${JSON.stringify(g, null, 2)};\n${SEED_END_MARKER}`;
+    const updated =
+      content.slice(0, startIdx) +
+      replacement +
+      content.slice(endIdx + SEED_END_MARKER.length);
+
+    if (updated !== content) {
+      fs.writeFileSync(apiSeedFile, updated, 'utf8');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readMeta(): GalleryMeta {
+  const g = readGallery();
+  const fallback: GalleryMeta = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    count: g.videos.length,
+    lastChangeNote: 'النسخة الحالية من المعرض',
+    autoSyncedToCode: !isVercel,
+  };
+  const saved = readJSON<GalleryMeta>(metaFile, fallback);
+  return {
+    version: Number(saved.version) || 1,
+    updatedAt: saved.updatedAt || fallback.updatedAt,
+    count: g.videos.length,
+    lastChangeNote: saved.lastChangeNote || fallback.lastChangeNote,
+    autoSyncedToCode: typeof saved.autoSyncedToCode === 'boolean' ? saved.autoSyncedToCode : !isVercel,
+  };
+}
+
+function writeGallery(g: GalleryData, changeNote = 'تم تحديث بيانات المعرض'): GalleryMeta {
   writeJSON(galleryFile, g);
+  const autoSyncedToCode = syncSeedCodeFile(g);
+  const meta: GalleryMeta = {
+    version: Date.now(),
+    updatedAt: new Date().toISOString(),
+    count: Array.isArray(g.videos) ? g.videos.length : 0,
+    lastChangeNote: changeNote,
+    autoSyncedToCode,
+  };
+  try {
+    writeJSON(metaFile, meta);
+  } catch {}
+  return meta;
 }
 
 function readHistory(): HistoryItem[] {
@@ -514,7 +583,8 @@ app.post('/api/gallery', express.json({ limit: '1mb' }), (req, res) => {
       if (!valid.has(v.category)) v.category = 'all';
     });
   }
-  writeGallery(g);
+  const meta = writeGallery(g, 'تم تحديث إعدادات وتصنيفات المعرض');
+  res.setHeader('X-Gallery-Version', String(meta.version));
   res.json(g);
 });
 
@@ -534,7 +604,8 @@ app.post('/api/gallery/add', express.json({ limit: '512kb' }), (req, res) => {
     date: new Date().toISOString(),
   };
   g.videos.unshift(video);
-  writeGallery(g);
+  const meta = writeGallery(g, `تمت إضافة فيديو: ${video.name}`);
+  res.setHeader('X-Gallery-Version', String(meta.version));
   res.json(video);
 });
 
@@ -549,23 +620,25 @@ app.post('/api/gallery/update', express.json({ limit: '128kb' }), (req, res) => 
   if (typeof body.category === 'string' && g.categories.some((c) => c.id === body.category)) {
     v.category = body.category;
   }
-  writeGallery(g);
+  const meta = writeGallery(g, `تم تعديل بيانات الفيديو: ${v.name}`);
+  res.setHeader('X-Gallery-Version', String(meta.version));
   res.json(v);
 });
 
 app.post('/api/gallery/remove', express.json({ limit: '64kb' }), (req, res) => {
   const body = req.body || {};
   const g = readGallery();
+  const removed = g.videos.find((v) => v.id === body.id);
   g.videos = g.videos.filter((v) => v.id !== body.id);
-  writeGallery(g);
-  res.json({ ok: true });
+  const meta = writeGallery(g, removed ? `تم حذف فيديو: ${removed.name}` : 'تم حذف فيديو من المعرض');
+  res.json({ ok: true, meta });
 });
 
 app.post('/api/gallery/clear', (_req, res) => {
   const g = readGallery();
   g.videos = [];
-  writeGallery(g);
-  res.json({ ok: true });
+  const meta = writeGallery(g, 'تم مسح جميع الفيديوهات من المعرض');
+  res.json({ ok: true, meta });
 });
 
 app.post('/api/gallery/move', express.json({ limit: '64kb' }), (req, res) => {
@@ -575,8 +648,37 @@ app.post('/api/gallery/move', express.json({ limit: '64kb' }), (req, res) => {
   if (v && g.categories.some((c) => c.id === body.category)) {
     v.category = body.category;
   }
-  writeGallery(g);
-  res.json({ ok: true });
+  const meta = writeGallery(g, v ? `تم تغيير تصنيف: ${v.name}` : 'تم تحديث تصنيف فيديو');
+  res.json({ ok: true, meta });
+});
+
+app.get('/api/gallery/meta', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(readMeta());
+});
+
+app.get('/api/gallery/code', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const g = readGallery();
+  const meta = readMeta();
+  const json = JSON.stringify(g, null, 2);
+  const tsSnippet = `${SEED_START_MARKER}\nconst EMBEDDED_SEED_GALLERY: GalleryData = ${json};\n${SEED_END_MARKER}`;
+  res.json({
+    json,
+    tsSnippet,
+    updatedAt: meta.updatedAt,
+    count: g.videos.length,
+    lastChangeNote: meta.lastChangeNote,
+    autoSyncedToCode: meta.autoSyncedToCode,
+  });
+});
+
+app.get('/api/gallery/export-json', (_req, res) => {
+  const g = readGallery();
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="gallery.json"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(JSON.stringify(g, null, 2));
 });
 
 app.get('/api/gallery/export', (_req, res) => {

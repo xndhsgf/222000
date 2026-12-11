@@ -3,11 +3,15 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Code2,
   Copy,
+  Eye,
   Link2,
   Loader2,
   Plus,
+  RefreshCw,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import type { GalleryCategory, GalleryVideo, HistoryEntry } from '../types';
 import { formatBytes } from '../utils/format';
@@ -31,6 +35,8 @@ interface UploadWorkspaceProps {
   isVercel?: boolean;
   onUploaded: (entry: HistoryEntry) => void;
   onVideoAdded: (video: GalleryVideo) => void;
+  onOpenGallery?: () => void;
+  onOpenCodeSync?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -43,6 +49,8 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   isVercel = false,
   onUploaded,
   onVideoAdded,
+  onOpenGallery,
+  onOpenCodeSync,
   onNotify,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -63,6 +71,8 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   const [directLink, setDirectLink] = useState('');
   const [directCategory, setDirectCategory] = useState('all');
   const [addingDirect, setAddingDirect] = useState(false);
+  const [detectedUpdatesCount, setDetectedUpdatesCount] = useState(0);
+  const [lastDetectedTitle, setLastDetectedTitle] = useState('');
 
   const updateUserhash = (val: string) => {
     setUserhash(val);
@@ -195,9 +205,11 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
             }),
           });
           if (addRes.ok) {
-            const addedVideo = await addRes.json();
-            onVideoAdded(addedVideo as GalleryVideo);
+            const addedVideo = (await addRes.json()) as GalleryVideo;
+            onVideoAdded(addedVideo);
             added = true;
+            setDetectedUpdatesCount((c) => c + 1);
+            setLastDetectedTitle(addedVideo.name);
           }
         }
 
@@ -240,12 +252,14 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
       }),
     });
     if (res.ok) {
-      const video = await res.json();
-      onVideoAdded(video as GalleryVideo);
+      const video = (await res.json()) as GalleryVideo;
+      onVideoAdded(video);
+      setDetectedUpdatesCount((c) => c + 1);
+      setLastDetectedTitle(video.name);
       setQueue((prev) =>
         prev.map((q) => (q.localId === item.localId ? { ...q, addedToGallery: true } : q)),
       );
-      onNotify('تمت إضافة الفيديو إلى المعرض');
+      onNotify('تمت إضافة الفيديو إلى المعرض وتحديث الأكواد');
     }
   };
 
@@ -273,12 +287,14 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
           category: directCategory,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as GalleryVideo & { error?: string };
       if (!res.ok) throw new Error(data.error || 'تعذر إضافة الرابط');
-      onVideoAdded(data as GalleryVideo);
+      onVideoAdded(data);
+      setDetectedUpdatesCount((c) => c + 1);
+      setLastDetectedTitle(data.name);
       setDirectName('');
       setDirectLink('');
-      onNotify('تمت إضافة الرابط للمعرض بنجاح');
+      onNotify('تمت إضافة الرابط للمعرض وتحديث الأكواد');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر إضافة الرابط');
     } finally {
@@ -287,8 +303,63 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-      <div className="space-y-6 lg:col-span-8">
+    <div className="space-y-6">
+      {detectedUpdatesCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-amber-500/35 bg-[#16151c] px-5 py-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-zinc-950"
+              style={{ backgroundColor: accent }}
+            >
+              <RefreshCw className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <h3 className="font-display text-sm font-bold text-zinc-50">
+                تحديث جديد جاهز في المشروع ({detectedUpdatesCount}{' '}
+                {detectedUpdatesCount === 1 ? 'فيديو جديد' : 'فيديوهات جديدة'})
+              </h3>
+              <p className="text-xs text-zinc-400 truncate">
+                تم رصد إضافة «{lastDetectedTitle}» وتحديث بيانات المعرض والأكواد المدمجة تلقائيًا.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenGallery && (
+              <button
+                type="button"
+                onClick={onOpenGallery}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-100 transition-colors hover:border-zinc-500 whitespace-nowrap"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>عرض في المعرض</span>
+              </button>
+            )}
+            {onOpenCodeSync && (
+              <button
+                type="button"
+                onClick={onOpenCodeSync}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold text-zinc-950 transition-opacity hover:opacity-90 whitespace-nowrap"
+                style={{ backgroundColor: accent }}
+              >
+                <Code2 className="h-3.5 w-3.5" />
+                <span>عرض وتصدير تحديث الأكواد</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDetectedUpdatesCount(0)}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-100"
+              aria-label="إخفاء التنبيه"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+        <div className="space-y-6 lg:col-span-8">
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -629,6 +700,7 @@ export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
           </button>
         </form>
       </aside>
+      </div>
     </div>
   );
 };
