@@ -33,7 +33,7 @@ interface UploadWorkspaceProps {
   onNotify: (msg: string) => void;
 }
 
-const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks (safe under Cloud Run 32MB limit)
+const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB chunks (safe under Vercel 4.5MB & Cloud Run 32MB limits)
 
 export const UploadWorkspace: React.FC<UploadWorkspaceProps> = ({
   categories,
